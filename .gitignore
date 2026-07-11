@@ -1,0 +1,16 @@
+node_modules/
+dist/
+release/
+.DS_Store
+.idea/
+.playwright-mcp/
+*.log
+*.p8
+*.p12
+*.cer
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts

@@ -1,0 +1,112 @@
+{
+  "name": "relay",
+  "private": true,
+  "version": "0.1.0",
+  "description": "A desktop workspace for managing local Codex, Claude Code, shell, git, and dev-server terminal sessions.",
+  "author": "Relay contributors",
+  "license": "MIT",
+  "homepage": "https://github.com/OWNER/relay",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OWNER/relay.git"
+  },
+  "bugs": {
+    "url": "https://github.com/OWNER/relay/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "electron:dev": "NODE_ENV=development electron .",
+    "app": "npm run build && electron .",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "icons:build": "node scripts/generate-icons.cjs",
+    "dist": "npm run dist:local",
+    "dist:local": "node scripts/build-local-mac.cjs",
+    "dist:mac": "npm run dist:local",
+    "dist:zip": "npm run dist:local",
+    "release:check:mac": "node scripts/check-mac-production-release.cjs",
+    "release:verify:mac": "node scripts/verify-mac-release.cjs",
+    "release:checksums": "node scripts/create-release-checksums.cjs",
+    "dist:prod:mac": "node scripts/build-production-mac.cjs",
+    "dist:prod:mac:arm64": "node scripts/build-production-mac.cjs --arm64",
+    "dist:prod:mac:x64": "node scripts/build-production-mac.cjs --x64",
+    "dist:prod:win": "node scripts/build-target.cjs win",
+    "dist:prod:linux": "node scripts/build-target.cjs linux"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-search": "^0.16.0",
+    "@xterm/addon-web-links": "^0.12.0",
+    "@xterm/addon-webgl": "^0.19.0",
+    "@xterm/xterm": "^6.0.0",
+    "node-pty": "^1.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.0.0",
+    "electron": "^43.1.0",
+    "electron-builder": "^26.15.3",
+    "typescript": "^5.8.3",
+    "vite": "^7.0.0"
+  },
+  "build": {
+    "appId": "com.relay.agentterminal",
+    "productName": "Relay",
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/node-pty/**/*"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.icns",
+      "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
+      "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "gatekeeperAssess": false,
+      "notarize": true,
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "win": {
+      "icon": "build/icon.ico",
+      "artifactName": "${productName}-${version}-windows-${arch}.${ext}",
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true
+    },
+    "linux": {
+      "icon": "build/icons",
+      "artifactName": "${productName}-${version}-linux-${arch}.${ext}",
+      "category": "Development",
+      "target": [
+        "AppImage",
+        "deb"
+      ]
+    }
+  }
+}
