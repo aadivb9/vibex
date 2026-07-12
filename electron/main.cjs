@@ -1,14 +1,19 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
 const pty = require('node-pty');
 const fs = require('node:fs');
-const { execFileSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { execFile, execFileSync } = require('node:child_process');
 
 const isDev = !app.isPackaged && process.env.NODE_ENV === 'development';
 const terminals = new Map();
 const senderSubscriptions = new Map();
 const TERMINAL_BUFFER_LIMIT = 1_000_000;
+const TERMINAL_INPUT_LIMIT = 64 * 1024;
+const TERMINAL_SUBMIT_LIMIT = 100_000;
+const TERMINAL_DIMENSION_LIMIT = 1_000;
+const FILE_PREVIEW_LIMIT = 1_000_000;
 const WORKSPACE_STATE_VERSION = 2;
 const LEGACY_WORKSPACE_STATE_VERSION = 1;
 const SESSION_KINDS = new Set(['codex', 'claude', 'shell', 'server', 'git']);
@@ -17,7 +22,13 @@ const AGENT_CLI_NAMES = new Set(['codex', 'claude']);
 const SESSION_STATES = new Set(['starting', 'running', 'done', 'idle', 'failed', 'stopped']);
 const SPLIT_DIRECTIONS = new Set(['horizontal', 'vertical']);
 const PROCESS_POLL_INTERVAL_MS = 500;
+const CWD_POLL_INTERVAL_MS = 2_000;
+const PROCESS_INSPECTION_TIMEOUT_MS = 1_000;
+const RENDERER_CRASH_WINDOW_MS = 60_000;
+const RENDERER_CRASH_RECOVERY_LIMIT = 3;
 let workspaceWrite = Promise.resolve();
+let quitDrainStarted = false;
+let windowStateTimer = null;
 
 function safeSend(webContents, channel, payload) {
   if (webContents.isDestroyed()) return false;
@@ -46,8 +57,114 @@ function workspaceStatePath() {
   return path.join(app.getPath('userData'), 'workspace-state.json');
 }
 
+function windowStatePath() {
+  return path.join(app.getPath('userData'), 'window-state.json');
+}
+
+function validWindowBounds(value) {
+  if (!isRecord(value)) return null;
+  const { x, y, width, height } = value;
+  if (![x, y, width, height].every(Number.isInteger)) return null;
+  if (width < 980 || height < 680 || width > 10_000 || height > 10_000) return null;
+
+  const visible = screen.getAllDisplays().some(({ workArea }) => {
+    const overlapWidth = Math.min(x + width, workArea.x + workArea.width) - Math.max(x, workArea.x);
+    const overlapHeight = Math.min(y + height, workArea.y + workArea.height) - Math.max(y, workArea.y);
+    return overlapWidth >= 120 && overlapHeight >= 80;
+  });
+  return visible ? { x, y, width, height } : null;
+}
+
+function loadWindowState() {
+  try {
+    const value = JSON.parse(fs.readFileSync(windowStatePath(), 'utf8'));
+    const bounds = validWindowBounds(value.bounds);
+    return bounds ? { bounds, maximized: value.maximized === true } : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistWindowState(window) {
+  if (!window || window.isDestroyed() || window.isMinimized() || window.isFullScreen()) return;
+  const statePath = windowStatePath();
+  const temporaryPath = `${statePath}.tmp`;
+  const value = {
+    bounds: window.getNormalBounds(),
+    maximized: window.isMaximized(),
+  };
+  try {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temporaryPath, statePath);
+  } catch (error) {
+    console.error('Failed to save window state', error);
+  }
+}
+
+function scheduleWindowStateSave(window) {
+  if (windowStateTimer) clearTimeout(windowStateTimer);
+  windowStateTimer = setTimeout(() => {
+    windowStateTimer = null;
+    persistWindowState(window);
+  }, 250);
+  windowStateTimer.unref?.();
+}
+
 function isShortString(value, maxLength = 4096) {
   return typeof value === 'string' && value.length > 0 && value.length <= maxLength;
+}
+
+function isRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validTerminalId(value) {
+  return isShortString(value, 256) ? value : null;
+}
+
+function validTerminalDimension(value, fallback) {
+  return Number.isInteger(value) && value > 0 && value <= TERMINAL_DIMENSION_LIMIT
+    ? value
+    : fallback;
+}
+
+function terminalForSender(sender, id) {
+  const record = terminals.get(validTerminalId(id));
+  return record?.subscribers.has(sender.id) ? record : null;
+}
+
+function normalizeTerminalOptions(value) {
+  const options = value === undefined ? {} : value;
+  if (!isRecord(options)) throw new Error('Terminal options must be an object.');
+
+  const id = options.id === undefined ? `pty-${randomUUID()}` : validTerminalId(options.id);
+  if (!id) throw new Error('Terminal id must be a non-empty string up to 256 characters.');
+
+  const command = options.command === undefined ? '$SHELL' : options.command;
+  if (!isShortString(command, 16_384)) {
+    throw new Error('Terminal command must be a non-empty string up to 16,384 characters.');
+  }
+
+  const cwd = options.cwd === undefined ? os.homedir() : options.cwd;
+  if (!isShortString(cwd) || !path.isAbsolute(cwd)) {
+    throw new Error('Terminal working directory must be an absolute path.');
+  }
+  try {
+    if (!fs.statSync(cwd).isDirectory()) throw new Error('not a directory');
+  } catch {
+    throw new Error(`Terminal working directory is unavailable: ${cwd}`);
+  }
+
+  return {
+    id,
+    command,
+    cwd,
+    kind: SESSION_KINDS.has(options.kind) ? options.kind : 'shell',
+    title: isShortString(options.title, 256) ? options.title : 'Terminal',
+    cols: validTerminalDimension(options.cols, 80),
+    rows: validTerminalDimension(options.rows, 24),
+  };
 }
 
 function sanitizeLayout(node, paneIds, seenPaneIds, depth = 0) {
@@ -159,7 +276,7 @@ function sanitizeWorkspaceData(value) {
   if (value.workspacePath !== null && value.workspacePath !== undefined && !isShortString(value.workspacePath)) {
     return null;
   }
-  if (value.arrangement !== 'custom' && !SPLIT_DIRECTIONS.has(value.arrangement)) return null;
+  if (value.arrangement !== 'custom' && value.arrangement !== 'grid' && !SPLIT_DIRECTIONS.has(value.arrangement)) return null;
 
   return {
     workspacePath: value.workspacePath || null,
@@ -323,10 +440,69 @@ function agentKindForProcess(value) {
   const name = terminalProcessName(value);
   if (name === 'codex' || name.startsWith('codex-')) return 'codex';
   if (name === 'claude' || name.startsWith('claude-')) return 'claude';
+  // Claude Code 2.x currently reports its version (for example "2.1.207")
+  // through node-pty's foreground-process field instead of its executable.
+  if (/^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/i.test(name)) return 'claude';
   return null;
 }
 
-function refreshTerminalProcess(record) {
+function agentKindForTerminalOutput(data) {
+  if (typeof data !== 'string') return null;
+  // Codex sets an OSC terminal title while it runs. Output inspection covers
+  // shells where node-pty reports the shell instead of the foreground CLI.
+  if (/\x1b\]0;[^\x07]*\bcodex\b|\bopenai codex\b/i.test(data)) return 'codex';
+  // Claude Code announces itself both in the terminal title and in its first
+  // rendered frame. This covers builds that report only a version number via
+  // node-pty instead of their executable name.
+  if (
+    /\x1b\]0;[^\x07]*\bclaude code\b|\bclaude code\s*v?\d+\.\d+|\bv?\d+\.\d+(?:\.\d+)?\s+\(claude code\)/i.test(data)
+  ) {
+    return 'claude';
+  }
+  return null;
+}
+
+function execFileText(file, args) {
+  return new Promise((resolve) => {
+    execFile(file, args, {
+      encoding: 'utf8',
+      timeout: PROCESS_INSPECTION_TIMEOUT_MS,
+      windowsHide: true,
+      maxBuffer: 64 * 1024,
+    }, (error, stdout) => resolve(error ? '' : String(stdout).trim()));
+  });
+}
+
+async function processCommandForPid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || process.platform === 'win32') return '';
+  return execFileText('ps', ['-p', String(pid), '-o', 'comm=']);
+}
+
+async function terminalWorkingDirectory(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || process.platform === 'win32') return null;
+  try {
+    let cwd;
+    if (process.platform === 'linux') {
+      cwd = await fs.promises.readlink(`/proc/${pid}/cwd`);
+    } else if (process.platform === 'darwin') {
+      const output = await execFileText('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn']);
+      cwd = output
+        .split(/\r?\n/)
+        .find((line) => line.startsWith('n'))
+        ?.slice(1);
+    }
+    if (!cwd || !path.isAbsolute(cwd) || !(await fs.promises.stat(cwd)).isDirectory()) return null;
+    return cwd;
+  } catch {
+    return null;
+  }
+}
+
+function isLiveTerminalRecord(record) {
+  return !record.forgotten && terminals.get(record.id) === record;
+}
+
+async function inspectTerminalProcess(record) {
   let process;
   try {
     process = record.term.process;
@@ -335,7 +511,28 @@ function refreshTerminalProcess(record) {
   }
 
   const processName = terminalProcessName(process);
-  const detectedAgentKind = agentKindForProcess(process);
+  const now = Date.now();
+  const shouldPollCwd = now - record.lastCwdPollAt >= CWD_POLL_INTERVAL_MS;
+  if (shouldPollCwd) {
+    record.lastCwdPollAt = now;
+  }
+
+  // node-pty normally exposes the foreground executable through `process`.
+  // The matcher above also handles Claude's version-only value; the PTY leader
+  // remains a useful fallback for agent sessions launched directly.
+  const processAgentKind = agentKindForProcess(process);
+  const [fallbackProcess, cwd] = await Promise.all([
+    processAgentKind ? Promise.resolve('') : processCommandForPid(record.term.pid),
+    shouldPollCwd ? terminalWorkingDirectory(record.term.pid) : Promise.resolve(null),
+  ]);
+  if (!isLiveTerminalRecord(record)) return;
+
+  if (cwd && cwd !== record.cwd) {
+    record.cwd = cwd;
+    broadcastTerminal(record, 'terminal:cwd', { id: record.id, cwd });
+  }
+
+  const detectedAgentKind = processAgentKind || agentKindForProcess(fallbackProcess);
   let kind = record.baseKind;
 
   if (detectedAgentKind) {
@@ -355,6 +552,18 @@ function refreshTerminalProcess(record) {
   broadcastTerminal(record, 'terminal:process', { id: record.id, process: process || '', kind });
 }
 
+function refreshTerminalProcess(record) {
+  if (!isLiveTerminalRecord(record) || record.processInspectionInFlight) return;
+  record.processInspectionInFlight = true;
+  void inspectTerminalProcess(record)
+    .catch((error) => {
+      if (isLiveTerminalRecord(record)) console.error('Failed to inspect terminal process', error);
+    })
+    .finally(() => {
+      record.processInspectionInFlight = false;
+    });
+}
+
 function monitorTerminalProcess(record) {
   refreshTerminalProcess(record);
   record.processMonitor = setInterval(() => refreshTerminalProcess(record), PROCESS_POLL_INTERVAL_MS);
@@ -362,6 +571,7 @@ function monitorTerminalProcess(record) {
 }
 
 function forgetTerminal(record) {
+  record.forgotten = true;
   if (record.processMonitor) {
     clearInterval(record.processMonitor);
     record.processMonitor = null;
@@ -373,21 +583,107 @@ function forgetTerminal(record) {
   record.subscribers.clear();
 }
 
+function externalUrl(value) {
+  try {
+    const parsed = new URL(String(value));
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function openExternalUrl(value) {
+  const parsed = externalUrl(value);
+  if (!parsed) return false;
+  try {
+    await shell.openExternal(parsed.toString());
+    return true;
+  } catch (error) {
+    console.error('Failed to open external URL', error);
+    return false;
+  }
+}
+
+async function readWorkspaceFileReference(sender, value) {
+  if (!isRecord(value)) throw new Error('File reference must be an object.');
+  const record = terminalForSender(sender, value.terminalId);
+  if (!record) throw new Error('This terminal session is no longer available.');
+  if (!isShortString(value.path)) throw new Error('File path is missing or too long.');
+
+  const requestedPath = value.path.trim().replace(/^[`'\"]|[`'\"]$/g, '');
+  const workspaceRoot = await fs.promises.realpath(record.cwd);
+  const candidate = path.isAbsolute(requestedPath)
+    ? requestedPath
+    : path.resolve(workspaceRoot, requestedPath.replace(/^~(?=$|[\\/])/, os.homedir()));
+
+  let filePath;
+  try {
+    filePath = await fs.promises.realpath(candidate);
+  } catch {
+    throw new Error(`Relay could not find ${requestedPath}.`);
+  }
+
+  const relativePath = path.relative(workspaceRoot, filePath);
+  if (relativePath === '..' || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath)) {
+    throw new Error('Relay only previews files inside this session\'s working directory.');
+  }
+
+  const stat = await fs.promises.stat(filePath);
+  if (!stat.isFile()) throw new Error('That reference is not a regular file.');
+  if (stat.size > FILE_PREVIEW_LIMIT) {
+    throw new Error('That file is too large to preview in Relay.');
+  }
+
+  const content = await fs.promises.readFile(filePath, 'utf8');
+  if (content.includes('\0')) throw new Error('Binary files cannot be previewed in Relay.');
+  const lineCount = Math.max(1, content.split('\n').length);
+  const requestedLine = Number.isInteger(value.line) ? value.line : 1;
+  const line = Math.min(lineCount, Math.max(1, requestedLine));
+  const requestedEndLine = Number.isInteger(value.endLine) ? value.endLine : line;
+  const endLine = Math.min(lineCount, Math.max(line, requestedEndLine));
+  const column = Number.isInteger(value.column) ? Math.max(1, value.column) : 1;
+
+  return {
+    path: filePath,
+    relativePath: relativePath || path.basename(filePath),
+    content,
+    line,
+    endLine,
+    column,
+  };
+}
+
 function createWindow() {
+  const savedWindowState = loadWindowState();
+  const rendererCrashTimes = [];
+  let rendererRecoveryTimer = null;
+  let windowClosing = false;
   const window = new BrowserWindow({
     width: 1440,
     height: 920,
+    ...(savedWindowState?.bounds ?? {}),
     minWidth: 980,
     minHeight: 680,
     title: 'Relay',
-    backgroundColor: '#1b1a15',
+    backgroundColor: '#1d1c19',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
+  });
+
+  // Relay has no in-app web content. Keep unexpected navigation in the
+  // system browser and never allow a renderer-created Electron window.
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    void openExternalUrl(url);
+    return { action: 'deny' };
+  });
+  window.webContents.on('will-navigate', (event, url) => {
+    event.preventDefault();
+    void openExternalUrl(url);
   });
 
   window.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
@@ -396,6 +692,32 @@ function createWindow() {
 
   window.webContents.on('render-process-gone', (_event, details) => {
     console.error('Renderer process gone', details);
+    if (details.reason === 'clean-exit' || quitDrainStarted || windowClosing || window.isDestroyed()) return;
+
+    const now = Date.now();
+    while (rendererCrashTimes[0] < now - RENDERER_CRASH_WINDOW_MS) rendererCrashTimes.shift();
+    if (rendererCrashTimes.length >= RENDERER_CRASH_RECOVERY_LIMIT) {
+      console.error('Renderer recovery stopped after repeated crashes', {
+        crashes: rendererCrashTimes.length + 1,
+        windowMs: RENDERER_CRASH_WINDOW_MS,
+      });
+      return;
+    }
+
+    rendererCrashTimes.push(now);
+    const recoveryDelay = Math.min(250 * (2 ** (rendererCrashTimes.length - 1)), 2_000);
+    if (rendererRecoveryTimer) clearTimeout(rendererRecoveryTimer);
+    rendererRecoveryTimer = setTimeout(() => {
+      rendererRecoveryTimer = null;
+      if (quitDrainStarted || windowClosing || window.isDestroyed() || window.webContents.isDestroyed()) return;
+      console.warn('Reloading renderer after crash', { reason: details.reason, recoveryDelay });
+      try {
+        window.webContents.reload();
+      } catch (error) {
+        console.error('Failed to reload renderer after crash', error);
+      }
+    }, recoveryDelay);
+    rendererRecoveryTimer.unref?.();
   });
 
   window.webContents.on('console-message', (details) => {
@@ -407,12 +729,28 @@ function createWindow() {
     }
   });
 
+  window.on('resize', () => scheduleWindowStateSave(window));
+  window.on('move', () => scheduleWindowStateSave(window));
+  window.on('close', () => {
+    windowClosing = true;
+    if (rendererRecoveryTimer) {
+      clearTimeout(rendererRecoveryTimer);
+      rendererRecoveryTimer = null;
+    }
+    if (windowStateTimer) {
+      clearTimeout(windowStateTimer);
+      windowStateTimer = null;
+    }
+    persistWindowState(window);
+  });
+
   if (isDev) {
     window.loadURL('http://localhost:5173');
     window.webContents.openDevTools({ mode: 'detach' });
   } else {
     window.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
+  if (savedWindowState?.maximized) window.maximize();
 }
 
 function defaultShell() {
@@ -500,6 +838,36 @@ function resolveAgentExecutable(name) {
   return resolveExecutableFromKnownPaths(name) || resolveExecutableFromLoginShell(name);
 }
 
+function gitBranchForDirectory(value) {
+  if (!isShortString(value) || !path.isAbsolute(value)) return null;
+  try {
+    if (!fs.statSync(value).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+
+  try {
+    return execFileSync('git', ['-C', value, 'symbolic-ref', '--quiet', '--short', 'HEAD'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim() || null;
+  } catch {
+    try {
+      const commit = execFileSync('git', ['-C', value, 'rev-parse', '--short', 'HEAD'], {
+        encoding: 'utf8',
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      return commit ? `detached@${commit}` : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
 function agentDependencyStatus() {
   return Object.fromEntries(
     Array.from(AGENT_CLI_NAMES, (name) => {
@@ -550,15 +918,11 @@ function buildAppMenu() {
 }
 
 ipcMain.handle('shell:open-external', (_event, url) => {
-  let parsed;
-  try {
-    parsed = new URL(String(url));
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-  shell.openExternal(parsed.toString());
-  return true;
+  return openExternalUrl(url);
+});
+
+ipcMain.handle('workspace:read-file-reference', (event, value) => {
+  return readWorkspaceFileReference(event.sender, value);
 });
 
 ipcMain.handle('workspace:choose-folder', async () => {
@@ -570,6 +934,8 @@ ipcMain.handle('workspace:choose-folder', async () => {
 });
 
 ipcMain.handle('system:agent-dependencies', () => agentDependencyStatus());
+
+ipcMain.handle('workspace:git-branch', (_event, cwd) => gitBranchForDirectory(cwd));
 
 ipcMain.handle('workspace:bootstrap', async () => {
   await workspaceWrite.catch(() => undefined);
@@ -589,23 +955,23 @@ ipcMain.handle('workspace:save', (_event, value) => {
   return operation.then(() => true);
 });
 
-ipcMain.handle('terminal:create', (event, options = {}) => {
-  const id = options.id || `pty-${Date.now()}`;
+ipcMain.handle('terminal:create', (event, rawOptions) => {
+  const options = normalizeTerminalOptions(rawOptions);
+  const { id } = options;
   const existing = terminals.get(id);
   if (existing) {
     subscribeTerminal(existing, event.sender);
     return publicTerminal(existing, true, true);
   }
 
-  const cwd = options.cwd || os.homedir();
   const { file, args } = splitCommand(options.command);
   let term;
   try {
     term = pty.spawn(file, args, {
       name: 'xterm-256color',
-      cols: options.cols || 80,
-      rows: options.rows || 24,
-      cwd,
+      cols: options.cols,
+      rows: options.rows,
+      cwd: options.cwd,
       env: {
         ...process.env,
         SHELL: defaultShell(),
@@ -620,25 +986,27 @@ ipcMain.handle('terminal:create', (event, options = {}) => {
       command: options.command,
       file,
       args,
-      cwd,
+      cwd: options.cwd,
       message: error.message,
     });
     throw error;
   }
 
-  const baseKind = SESSION_KINDS.has(options.kind) ? options.kind : 'shell';
   const record = {
     id,
     term,
-    cwd,
+    cwd: options.cwd,
     shell: file,
     command: typeof options.command === 'string' ? options.command : '$SHELL',
-    baseKind,
-    kind: baseKind,
+    baseKind: options.kind,
+    kind: options.kind,
     rootProcess: terminalProcessName(file),
     processName: '',
     processMonitor: null,
-    title: isShortString(options.title, 256) ? options.title : 'Terminal',
+    processInspectionInFlight: false,
+    forgotten: false,
+    lastCwdPollAt: 0,
+    title: options.title,
     sequence: 0,
     outputBuffer: '',
     subscribers: new Map(),
@@ -648,6 +1016,15 @@ ipcMain.handle('terminal:create', (event, options = {}) => {
   monitorTerminalProcess(record);
 
   term.onData((data) => {
+    const outputAgentKind = agentKindForTerminalOutput(data);
+    if (outputAgentKind && record.kind !== outputAgentKind) {
+      record.kind = outputAgentKind;
+      broadcastTerminal(record, 'terminal:process', {
+        id,
+        process: record.processName,
+        kind: outputAgentKind,
+      });
+    }
     record.sequence += 1;
     appendTerminalOutput(record, data);
     broadcastTerminal(record, 'terminal:data', { id, data, sequence: record.sequence });
@@ -661,24 +1038,33 @@ ipcMain.handle('terminal:create', (event, options = {}) => {
 });
 
 ipcMain.handle('terminal:attach', (event, id) => {
-  const record = terminals.get(id);
+  const terminalId = validTerminalId(id);
+  if (!terminalId) return null;
+  const record = terminals.get(terminalId);
   if (!record) return null;
   subscribeTerminal(record, event.sender);
   return publicTerminal(record, true, true);
 });
 
-ipcMain.on('terminal:detach', (event, { id }) => {
-  detachTerminal(terminals.get(id), event.sender.id);
+ipcMain.on('terminal:detach', (event, payload) => {
+  const record = terminalForSender(event.sender, payload?.id);
+  if (record) detachTerminal(record, event.sender.id);
 });
 
-ipcMain.on('terminal:write', (_event, { id, data }) => {
-  terminals.get(id)?.term.write(data);
+ipcMain.on('terminal:write', (event, payload) => {
+  const record = terminalForSender(event.sender, payload?.id);
+  if (!record || typeof payload?.data !== 'string' || payload.data.length > TERMINAL_INPUT_LIMIT) return;
+  record.term.write(payload.data);
 });
 
-ipcMain.handle('terminal:submit', (_event, { id, text }) => {
-  const record = terminals.get(id);
+ipcMain.handle('terminal:submit', (event, payload) => {
+  const record = terminalForSender(event.sender, payload?.id);
   if (!record) throw new Error('This terminal session is no longer running.');
+  const { text } = payload || {};
   if (typeof text !== 'string' || !text.trim()) throw new Error('Cannot send an empty message.');
+  if (text.length > TERMINAL_SUBMIT_LIMIT) {
+    throw new Error(`Message exceeds the ${TERMINAL_SUBMIT_LIMIT.toLocaleString()} character limit.`);
+  }
 
   // Codex and Claude Code both use interactive TUIs with bracketed-paste
   // support. Keep the full paste plus Enter in one PTY write so those input
@@ -687,35 +1073,66 @@ ipcMain.handle('terminal:submit', (_event, { id, text }) => {
   record.term.write(`\x1b[200~${normalizedText}\x1b[201~\r`);
 });
 
-ipcMain.on('terminal:resize', (_event, { id, cols, rows }) => {
-  const record = terminals.get(id);
-  if (record && cols > 0 && rows > 0) record.term.resize(cols, rows);
+ipcMain.on('terminal:resize', (event, payload) => {
+  const record = terminalForSender(event.sender, payload?.id);
+  if (!record) return;
+  const cols = validTerminalDimension(payload?.cols, null);
+  const rows = validTerminalDimension(payload?.rows, null);
+  if (cols && rows) record.term.resize(cols, rows);
 });
 
-ipcMain.on('terminal:kill', (_event, { id }) => {
-  const record = terminals.get(id);
+ipcMain.on('terminal:kill', (event, payload) => {
+  const record = terminalForSender(event.sender, payload?.id);
   if (!record) return;
-  forgetTerminal(record);
   killTerminal(record.term);
 });
 
-app.whenReady().then(() => {
-  buildAppMenu();
-  createWindow();
-});
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
-});
+if (!hasSingleInstanceLock) {
+  // Workspace persistence is a single-writer file. Let the existing Relay
+  // process own it and exit before this instance can create a renderer.
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const window = BrowserWindow.getAllWindows()[0];
+    if (!window) {
+      if (app.isReady()) createWindow();
+      return;
+    }
+    if (window.isMinimized()) window.restore();
+    window.show();
+    window.focus();
+  });
 
-app.on('before-quit', () => {
-  for (const record of Array.from(terminals.values())) {
-    forgetTerminal(record);
-    killTerminal(record.term);
-  }
-  senderSubscriptions.clear();
-});
+  app.whenReady().then(() => {
+    buildAppMenu();
+    createWindow();
+  });
 
-app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) createWindow();
-});
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+
+  app.on('before-quit', (event) => {
+    if (quitDrainStarted) return;
+    quitDrainStarted = true;
+    event.preventDefault();
+
+    for (const record of Array.from(terminals.values())) {
+      forgetTerminal(record);
+      killTerminal(record.term);
+    }
+    senderSubscriptions.clear();
+
+    // Renderer state saves are serialized through workspaceWrite. Give the
+    // newest snapshot a short chance to reach disk before allowing Electron
+    // to tear down the main process; the timeout guarantees quit cannot hang.
+    const timeout = new Promise((resolve) => setTimeout(resolve, 2_000));
+    void Promise.race([workspaceWrite.catch(() => undefined), timeout]).finally(() => app.quit());
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+}

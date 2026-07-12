@@ -5,11 +5,28 @@ import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
+import {
+  RUN_TEMPLATES,
+  bindTaskSession,
+  cancelRun,
+  createGoalRun,
+  reconcileSessions,
+  resolveTask,
+  restoreGoalRun,
+  retryTask,
+  selectDispatchableTasks,
+  selectRunProgress,
+  type AgentProvider,
+  type AgentTask,
+  type GoalRun,
+  type RunTemplateId,
+} from './orchestration';
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
 
 type SessionKind = 'codex' | 'claude' | 'shell' | 'server' | 'git';
 type SessionState = 'starting' | 'running' | 'done' | 'idle' | 'failed' | 'stopped';
+type AppTheme = 'blue' | 'orange';
 
 type Session = {
   id: string;
@@ -30,6 +47,7 @@ type Pane = {
 };
 
 type SplitDirection = 'horizontal' | 'vertical';
+type PaneArrangement = 'custom' | SplitDirection | 'grid';
 type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'center';
 
 type LayoutNode =
@@ -44,7 +62,7 @@ type WorkspaceSnapshot = {
   layout: LayoutNode;
   activePane: string;
   focusMode: boolean;
-  arrangement: 'custom' | SplitDirection;
+  arrangement: PaneArrangement;
 };
 
 type ProjectWorkspaceSnapshot = Omit<WorkspaceSnapshot, 'version'> & {
@@ -73,7 +91,7 @@ type WorkspaceState = {
   layout: LayoutNode;
   activePane: string;
   focusMode: boolean;
-  arrangement: 'custom' | SplitDirection;
+  arrangement: PaneArrangement;
 };
 
 type ProjectWorkspace = WorkspaceState & {
@@ -120,6 +138,28 @@ type DroppedFileReference = {
   path: string;
 };
 
+type TerminalFileReference = {
+  path: string;
+  line?: number;
+  endLine?: number;
+  column?: number;
+};
+
+type SourcePreview = {
+  path: string;
+  relativePath: string;
+  content: string;
+  line: number;
+  endLine: number;
+  column: number;
+};
+
+type SourceSelection = {
+  text: string;
+  startLine: number;
+  endLine: number;
+};
+
 type IconName =
   | 'relay'
   | 'folder'
@@ -131,8 +171,10 @@ type IconName =
   | 'git'
   | 'command'
   | 'focus'
+  | 'sidebar'
   | 'columns'
   | 'rows'
+  | 'grid'
   | 'pencil'
   | 'close'
   | 'grip'
@@ -148,7 +190,8 @@ type IconName =
   | 'play'
   | 'pause'
   | 'stop'
-  | 'sliders';
+  | 'sliders'
+  | 'question';
 
 type Launcher = {
   kind: SessionKind;
@@ -179,11 +222,31 @@ type SessionGroup = {
   sessions: Session[];
 };
 
+type ShortcutItem = {
+  keys: string[];
+  description: string;
+};
+
+type ShortcutGroup = {
+  label: string;
+  items: ShortcutItem[];
+};
+
 const AGENT_READY_IDLE_MS = 3200;
+// Screen changes this soon after a local keystroke are treated as the echo of
+// typing, not agent output, so they must not flip a settled session back to
+// "Running".
+const LOCAL_ECHO_GRACE_MS = 1500;
 const DEFAULT_TERMINAL_FONT_SIZE = 13;
 const MIN_TERMINAL_FONT_SIZE = 9;
 const MAX_TERMINAL_FONT_SIZE = 22;
+const MAX_PROMPT_LENGTH = 100_000;
 const FONT_SIZE_STORAGE_KEY = 'relay.fontSize';
+const THEME_STORAGE_KEY = 'relay.theme';
+const WORKSPACE_STORAGE_KEY = 'relay.workspace';
+const RUNS_STORAGE_KEY = 'relay.goalRuns';
+const RAIL_COLLAPSED_STORAGE_KEY = 'relay.railCollapsed';
+const COLLAPSED_GROUPS_STORAGE_KEY = 'relay.collapsedSessionGroups';
 const NOTIFICATIONS_STORAGE_KEY = 'relay.agentNotifications';
 const SPEECH_RATE_STORAGE_KEY = 'relay.speechRate';
 const SPEECH_VOICE_STORAGE_KEY = 'relay.speechVoice';
@@ -200,6 +263,9 @@ const MIN_PANE_HEIGHT_PX = 140;
 const KEYBOARD_RESIZE_STEP = 0.025;
 const agentKinds = new Set<SessionKind>(['codex', 'claude']);
 const CODEX_BUSY_TITLE = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s/;
+const CLAUDE_BUSY_SCREEN = /esc to interrupt/i;
+const SOURCE_FILE_REFERENCE_PATTERN =
+  /(?:^|[\s([{<"'`])((?:\/|\.{1,2}\/|~\/)?(?:[\w@.+-]+\/)*[\w@.+-]+\.(?:jsonc?|[cm]?[jt]sx?|ya?ml|toml|mdx?|css|scss|sass|less|html?|vue|svelte|py|rb|rs|go|java|kt|kts|swift|c|cc|cpp|cxx|h|hh|hpp|hxx|cs|php|sh|bash|zsh|fish|sql|graphql|gql|proto|xml|ini|env|txt))(?:(?::(\d+)(?::(\d+))?(?:-(\d+))?)|(?:#L(\d+)(?:-L?(\d+))?))?(?=$|[\s)\]}>,”"'`;,.!?])/gi;
 
 function storedFontSize(): number {
   try {
@@ -211,6 +277,67 @@ function storedFontSize(): number {
     // Storage can be unavailable; fall back to the default size.
   }
   return DEFAULT_TERMINAL_FONT_SIZE;
+}
+
+function storedTheme(): AppTheme {
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'blue' ? 'blue' : 'orange';
+  } catch {
+    return 'orange';
+  }
+}
+
+function storedRailCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(RAIL_COLLAPSED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function storedCollapsedSessionGroups(): Set<SessionGroupKey> {
+  try {
+    const value = JSON.parse(window.localStorage.getItem(COLLAPSED_GROUPS_STORAGE_KEY) ?? '[]');
+    if (!Array.isArray(value)) return new Set();
+    const validGroups = new Set<SessionGroupKey>(['needs-input', 'failed', 'working', 'other']);
+    return new Set(value.filter((key): key is SessionGroupKey => validGroups.has(key)));
+  } catch {
+    return new Set();
+  }
+}
+
+function storedGoalRuns(): GoalRun[] {
+  try {
+    const value = JSON.parse(window.localStorage.getItem(RUNS_STORAGE_KEY) ?? '[]');
+    if (!Array.isArray(value)) return [];
+    return value.flatMap((candidate) => {
+      const run = restoreGoalRun(candidate);
+      return run ? [run] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function terminalTheme(appTheme: AppTheme, kind: SessionKind) {
+  const isClaude = kind === 'claude';
+  const isCodex = kind === 'codex';
+  const isWarm = appTheme === 'orange';
+  const orangeAccent = isClaude || (!isCodex && appTheme === 'orange');
+  const accent = isClaude ? '#f29a5a' : isCodex ? '#4fb0ff' : orangeAccent ? '#f29a5a' : '#4b95f8';
+  return {
+    background: isWarm ? '#191816' : '#1a1d23',
+    foreground: isWarm ? '#e8e3d9' : '#d6dbe4',
+    cursor: accent,
+    cursorAccent: orangeAccent ? '#27150b' : '#0a1626',
+    selectionBackground: orangeAccent ? '#694025' : '#28547d',
+    selectionForeground: isWarm ? '#f2eee5' : '#eef4fc',
+    black: isWarm ? '#23211e' : '#21252d', red: '#f16a63', green: '#23d18b', yellow: '#e2b93b', blue: accent,
+    magenta: '#c586c0', cyan: '#29b8db', white: isWarm ? '#d0cabf' : '#d6dbe4', brightBlack: isWarm ? '#8f887d' : '#6d7480',
+    brightRed: '#ff7b73', brightGreen: '#3fe0a0', brightYellow: '#ecd08a',
+    brightBlue: orangeAccent ? '#ffb477' : '#68a7fb', brightMagenta: '#d7a0d5',
+    brightCyan: '#4fd6f5', brightWhite: isWarm ? '#f2eee5' : '#eef4fc',
+  };
 }
 
 function storedSpeechRate(): number {
@@ -273,6 +400,10 @@ const launchers: Launcher[] = [
   },
 ];
 
+function baseSessionKind(command: string, fallback: SessionKind): SessionKind {
+  return launchers.find((launcher) => launcher.command === command)?.kind ?? fallback;
+}
+
 const stateLabel: Record<SessionState, string> = {
   starting: 'Starting',
   running: 'Live',
@@ -299,14 +430,53 @@ const kindIcon: Record<SessionKind, IconName> = {
 };
 
 const MOD_KEY = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? '⌘' : 'Ctrl';
+const shortcutGroups: ShortcutGroup[] = [
+  {
+    label: 'Workspace',
+    items: [
+      { keys: [MOD_KEY, 'K'], description: 'Open the command center' },
+      { keys: [MOD_KEY, 'B'], description: 'Toggle the workspace rail' },
+      { keys: [MOD_KEY, '/'], description: 'Show keyboard shortcuts' },
+      { keys: [MOD_KEY, '1-9'], description: 'Jump to a session in the rail' },
+      { keys: ['Esc'], description: 'Exit focus mode or close the current overlay' },
+    ],
+  },
+  {
+    label: 'Panes',
+    items: [
+      { keys: [MOD_KEY, 'T'], description: 'Open a new shell pane' },
+      { keys: [MOD_KEY, '['], description: 'Go to the previous pane' },
+      { keys: [MOD_KEY, ']'], description: 'Go to the next pane' },
+      { keys: [MOD_KEY, 'Shift', 'W'], description: 'Close the active session' },
+      { keys: [MOD_KEY, 'Shift', 'F'], description: 'Toggle focus mode' },
+      { keys: [MOD_KEY, 'Shift', 'G'], description: 'Balance panes into a grid' },
+    ],
+  },
+  {
+    label: 'Terminal',
+    items: [
+      { keys: [MOD_KEY, 'F'], description: 'Find in the active terminal' },
+      { keys: [MOD_KEY, '+'], description: 'Increase terminal font size' },
+      { keys: [MOD_KEY, '-'], description: 'Decrease terminal font size' },
+      { keys: [MOD_KEY, '0'], description: 'Reset terminal font size' },
+    ],
+  },
+  {
+    label: 'Agent Composer',
+    items: [
+      { keys: ['Enter'], description: 'Send the inline prompt' },
+      { keys: ['Shift', 'Enter'], description: 'Insert a newline in the inline prompt' },
+      { keys: [MOD_KEY, 'Shift', 'E'], description: 'Expand the prompt editor' },
+      { keys: [MOD_KEY, 'Enter'], description: 'Send from the expanded editor' },
+    ],
+  },
+];
 
 const iconContent: Record<IconName, React.ReactNode> = {
   relay: (
     <>
-      <path d="M4.5 8.5h11.75" />
-      <path d="m13.25 5.5 3 3-3 3" />
-      <path d="M19.5 15.5H7.75" />
-      <path d="m10.75 12.5-3 3 3 3" />
+      <path d="M3.75 8.75 8.75 12 12 6.25 15.25 12 20.25 8.75" strokeWidth="2.8" />
+      <path d="M3.75 15.25 8.75 12 12 17.75 15.25 12 20.25 15.25" strokeWidth="2.8" />
     </>
   ),
   folder: <path d="M3.5 6.5h6l2 2h9v9.5a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18Z" />,
@@ -359,6 +529,13 @@ const iconContent: Record<IconName, React.ReactNode> = {
       <circle cx="12" cy="12" r="2.5" />
     </>
   ),
+  sidebar: (
+    <>
+      <rect x="3.5" y="4" width="17" height="16" rx="2" />
+      <path d="M9 4v16" />
+      <path d="M6.25 8h.01M6.25 12h.01M6.25 16h.01" />
+    </>
+  ),
   columns: (
     <>
       <rect x="3.5" y="4" width="17" height="16" rx="2" />
@@ -369,6 +546,14 @@ const iconContent: Record<IconName, React.ReactNode> = {
     <>
       <rect x="3.5" y="4" width="17" height="16" rx="2" />
       <path d="M3.5 12h17" />
+    </>
+  ),
+  grid: (
+    <>
+      <rect x="4.5" y="4.5" width="5.5" height="5.5" rx="0.75" />
+      <rect x="14" y="4.5" width="5.5" height="5.5" rx="0.75" />
+      <rect x="4.5" y="14" width="5.5" height="5.5" rx="0.75" />
+      <rect x="14" y="14" width="5.5" height="5.5" rx="0.75" />
     </>
   ),
   pencil: (
@@ -451,6 +636,12 @@ const iconContent: Record<IconName, React.ReactNode> = {
       <circle cx="8" cy="17" r="2" />
     </>
   ),
+  question: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M9.75 9.25a2.4 2.4 0 1 1 3.2 2.27c-.65.26-.95.73-.95 1.48v.4M12 17h.01" />
+    </>
+  ),
 };
 
 function Icon({ name, size = 16, className = '' }: { name: IconName; size?: number; className?: string }) {
@@ -478,8 +669,12 @@ function pathName(path?: string) {
 }
 
 function compactPath(path?: string) {
-  if (!path) return 'Uses your home directory';
+  if (!path) return 'Home directory';
   const parts = path.split(/[\\/]/).filter(Boolean);
+  const homeRoot = parts[0] === 'Users' || parts[0] === 'home';
+  if (homeRoot && parts.length >= 2) {
+    return parts.length === 2 ? '~' : `~/${parts.slice(2).join('/')}`;
+  }
   if (parts.length <= 3) return path;
   return `…/${parts.slice(-3).join('/')}`;
 }
@@ -498,6 +693,45 @@ function quotePathForTerminal(filePath: string) {
   }
   if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(filePath)) return filePath;
   return `'${filePath.replace(/'/g, `'\\''`)}'`;
+}
+
+function terminalFileReferences(line: string) {
+  const references: Array<TerminalFileReference & { start: number; length: number; text: string }> = [];
+  for (const match of line.matchAll(SOURCE_FILE_REFERENCE_PATTERN)) {
+    const path = match[1];
+    if (!path || match.index === undefined) continue;
+    const referenceOffset = match[0].lastIndexOf(path);
+    const text = match[0].slice(referenceOffset);
+    const lineNumber = Number(match[2] || match[5]) || undefined;
+    const column = Number(match[3]) || undefined;
+    const endLine = Number(match[4] || match[6]) || lineNumber;
+    references.push({
+      path,
+      ...(lineNumber ? { line: lineNumber } : {}),
+      ...(endLine ? { endLine } : {}),
+      ...(column ? { column } : {}),
+      start: match.index + referenceOffset,
+      length: text.length,
+      text,
+    });
+  }
+  return references;
+}
+
+function sourceLanguage(path: string) {
+  const extension = path.split('.').at(-1)?.toLowerCase() ?? '';
+  const aliases: Record<string, string> = {
+    ts: 'typescript',
+    tsx: 'tsx',
+    js: 'javascript',
+    jsx: 'jsx',
+    py: 'python',
+    rb: 'ruby',
+    rs: 'rust',
+    sh: 'shell',
+    yml: 'yaml',
+  };
+  return aliases[extension] ?? extension;
 }
 
 function sessionStatusLabel(session?: Session) {
@@ -539,6 +773,14 @@ function activityDateLabel(timestamp: number) {
   }).format(timestamp);
 }
 
+function commandResultUnavailable(
+  result: CommandCenterResult,
+  dependencies: AgentDependencies | null,
+) {
+  if (result.type !== 'launcher' || !result.launcher.dependency) return false;
+  return dependencies?.[result.launcher.dependency].available === false;
+}
+
 function storedNotificationPreference() {
   try {
     return (
@@ -571,6 +813,14 @@ function terminalTitleShowsAgentWorking(kind: SessionKind, title: string) {
   return kind === 'codex' && CODEX_BUSY_TITLE.test(title);
 }
 
+function terminalScreenShowsAgentWorking(kind: SessionKind, screen: string) {
+  // Claude Code keeps an "esc to interrupt" hint on the visible screen for
+  // the whole turn, including quiet thinking and tool waits where nothing
+  // redraws. While that hint is visible the agent is mid-turn, no matter how
+  // long the screen has been static.
+  return kind === 'claude' && CLAUDE_BUSY_SCREEN.test(screen);
+}
+
 function createSession(kind: SessionKind, title: string, command: string, cwd?: string): Session {
   const id = `${kind}-${crypto.randomUUID()}`;
   return {
@@ -583,6 +833,17 @@ function createSession(kind: SessionKind, title: string, command: string, cwd?: 
     lastActivityAt: Date.now(),
     cwd,
   };
+}
+
+function nextSessionTitle(launcher: Launcher, sessions: Session[]) {
+  const existingTitles = new Set(
+    sessions
+      .filter((session) => baseSessionKind(session.command, session.kind) === launcher.kind)
+      .map((session) => session.title),
+  );
+  let suffix = 1;
+  while (existingTitles.has(`${launcher.title} ${suffix}`)) suffix += 1;
+  return `${launcher.title} ${suffix}`;
 }
 
 function paneNode(paneId: string): LayoutNode {
@@ -716,6 +977,30 @@ function movePaneInLayout(
 function tiledLayout(paneIds: string[], direction: SplitDirection): LayoutNode {
   if (paneIds.length === 1) return paneNode(paneIds[0]);
   return { type: 'split', direction, children: paneIds.map(paneNode) };
+}
+
+function balancedGridLayout(paneIds: string[]): LayoutNode {
+  if (paneIds.length <= 1) return paneNode(paneIds[0]!);
+
+  const columns = Math.ceil(Math.sqrt(paneIds.length));
+  const gridColumns: LayoutNode[] = [];
+  const panesPerColumn = Math.floor(paneIds.length / columns);
+  const columnsWithOneExtraPane = paneIds.length % columns;
+  let nextPaneIndex = 0;
+
+  for (let columnIndex = 0; columnIndex < columns; columnIndex += 1) {
+    const columnSize = panesPerColumn + (columnIndex < columnsWithOneExtraPane ? 1 : 0);
+    const columnPanes = paneIds.slice(nextPaneIndex, nextPaneIndex + columnSize).map(paneNode);
+    nextPaneIndex += columnSize;
+    if (columnPanes.length === 0) continue;
+    gridColumns.push(
+      columnPanes.length === 1 ? columnPanes[0] : { type: 'split', direction: 'vertical', children: columnPanes },
+    );
+  }
+
+  return gridColumns.length === 1
+    ? gridColumns[0]
+    : { type: 'split', direction: 'horizontal', children: gridColumns };
 }
 
 function paneIdsInLayout(node: LayoutNode): string[] {
@@ -927,6 +1212,11 @@ function restoreWorkspace(
         if (!live) {
           return {
             ...session,
+            // Agent detection is intentionally dynamic: a plain shell becomes
+            // Codex/Claude while one of those CLIs owns its foreground process.
+            // A process cannot survive a full app quit, so restore the launcher's
+            // semantic kind instead of persisting that transient detection.
+            kind: baseSessionKind(session.command, session.kind),
             state: 'stopped',
             lastActivityAt: session.lastActivityAt ?? Date.now(),
             pid: undefined,
@@ -1113,6 +1403,19 @@ function commandMatchScore(primary: string, fields: Array<string | undefined>, q
   return -1;
 }
 
+function ShortcutKeys({ keys }: { keys: string[] }) {
+  return (
+    <span className="shortcut-keys" aria-label={keys.join(' plus ')}>
+      {keys.map((key, index) => (
+        <React.Fragment key={`${key}-${index}`}>
+          {index > 0 && <span aria-hidden="true">+</span>}
+          <kbd>{key}</kbd>
+        </React.Fragment>
+      ))}
+    </span>
+  );
+}
+
 function CommandCenter({
   open,
   query,
@@ -1231,7 +1534,7 @@ function CommandCenter({
   }, [activeResultIndex, commandResults.length, open]);
 
   const runResult = (result?: CommandCenterResult) => {
-    if (!result) return;
+    if (!result || commandResultUnavailable(result, agentDependencies)) return;
     if (result.type === 'launcher') onLaunch(result.launcher);
     else onSelectSession(result.session.id);
   };
@@ -1288,6 +1591,7 @@ function CommandCenter({
               }
             }}
             role="combobox"
+            aria-label="Search sessions and commands"
             aria-autocomplete="list"
             aria-expanded={open}
             aria-haspopup="listbox"
@@ -1326,13 +1630,20 @@ function CommandCenter({
                       key={result.id}
                       id={`command-result-${resultIndex}`}
                       data-command-index={resultIndex}
+                      data-kind={result.type === 'launcher' ? result.launcher.kind : result.session.kind}
                       type="button"
                       role="option"
                       aria-selected={selected}
                       aria-current={current ? 'true' : undefined}
+                      aria-disabled={dependencyMissing || undefined}
                       className={`command-result ${selected ? 'active' : ''} ${current ? 'current' : ''} ${
                         dependencyMissing ? 'dependency-missing' : ''
                       }`}
+                      title={
+                        result.type === 'launcher' && dependencyMissing
+                          ? `${result.launcher.title} CLI is not installed`
+                          : undefined
+                      }
                       onMouseEnter={() => setActiveResultIndex(resultIndex)}
                       onFocus={() => setActiveResultIndex(resultIndex)}
                       onClick={() => runResult(result)}
@@ -1360,7 +1671,7 @@ function CommandCenter({
                           {sessionStatusLabel(result.session)}
                         </span>
                       )}
-                      {selected && <kbd>↵</kbd>}
+                      {selected && !dependencyMissing && <kbd>↵</kbd>}
                     </button>
                   );
                 })}
@@ -1403,14 +1714,344 @@ function CommandCenter({
   );
 }
 
+const missionTaskLabel: Record<AgentTask['state'], string> = {
+  queued: 'Queued',
+  ready: 'Ready',
+  running: 'Working',
+  waiting: 'Needs review',
+  blocked: 'Blocked',
+  completed: 'Verified',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+};
+
+function MissionControl({
+  open,
+  runs,
+  activeRunId,
+  agentDependencies,
+  onClose,
+  onSelectRun,
+  onStart,
+  onDispatch,
+  onResolve,
+  onRetry,
+  onCancel,
+  onOpenSession,
+}: {
+  open: boolean;
+  runs: GoalRun[];
+  activeRunId: string | null;
+  agentDependencies: AgentDependencies | null;
+  onClose: () => void;
+  onSelectRun: (runId: string) => void;
+  onStart: (options: {
+    objective: string;
+    templateId: RunTemplateId;
+    providerPreference?: AgentProvider;
+    maxIterations: number;
+  }) => void;
+  onDispatch: (runId: string, taskId: string) => void;
+  onResolve: (runId: string, taskId: string) => void;
+  onRetry: (runId: string, taskId: string) => void;
+  onCancel: (runId: string) => void;
+  onOpenSession: (sessionId: string) => void;
+}) {
+  const [objective, setObjective] = useState('');
+  const [templateId, setTemplateId] = useState<RunTemplateId>('ship');
+  const [provider, setProvider] = useState<'mixed' | AgentProvider>('mixed');
+  const [maxIterations, setMaxIterations] = useState(4);
+  const objectiveRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeRun = runs.find((run) => run.id === activeRunId) ?? runs[0];
+  const progress = activeRun ? selectRunProgress(activeRun) : null;
+
+  useEffect(() => {
+    if (open && runs.length === 0) requestAnimationFrame(() => objectiveRef.current?.focus());
+  }, [open, runs.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, open]);
+
+  if (!open) return null;
+
+  const startRun = () => {
+    if (!objective.trim()) {
+      objectiveRef.current?.focus();
+      return;
+    }
+    onStart({
+      objective,
+      templateId,
+      providerPreference: provider === 'mixed' ? undefined : provider,
+      maxIterations,
+    });
+    setObjective('');
+  };
+
+  return (
+    <div className="mission-layer">
+      <button className="mission-scrim" type="button" aria-label="Close Mission Control" onClick={onClose} />
+      <aside className="mission-control" role="dialog" aria-modal="true" aria-label="Mission Control">
+        <header className="mission-header">
+          <div className="mission-title">
+            <span className="mission-mark"><Icon name="relay" size={17} /></span>
+            <span>
+              <strong>Mission Control</strong>
+              <small>Bounded, local multi-agent runs</small>
+            </span>
+          </div>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="Close Mission Control">
+            <Icon name="close" size={15} />
+          </button>
+        </header>
+
+        <section className="mission-compose" aria-labelledby="mission-objective-label">
+          <div className="mission-section-heading">
+            <span id="mission-objective-label">Objective</span>
+            <small>Agents run in parallel where dependencies allow</small>
+          </div>
+          <textarea
+            ref={objectiveRef}
+            value={objective}
+            rows={3}
+            placeholder="Describe the outcome, constraints, and proof you expect…"
+            onChange={(event) => setObjective(event.target.value)}
+          />
+          <div className="mission-template-grid" role="radiogroup" aria-label="Run strategy">
+            {RUN_TEMPLATES.map((template) => (
+              <button
+                key={template.id}
+                type="button"
+                role="radio"
+                aria-checked={templateId === template.id}
+                className={templateId === template.id ? 'selected' : ''}
+                onClick={() => setTemplateId(template.id)}
+              >
+                <strong>{template.name}</strong>
+                <span>{template.description}</span>
+              </button>
+            ))}
+          </div>
+          <div className="mission-options">
+            <label>
+              <span>Agents</span>
+              <select value={provider} onChange={(event) => setProvider(event.target.value as typeof provider)}>
+                <option value="mixed">Codex + Claude</option>
+                <option value="codex" disabled={agentDependencies?.codex.available === false}>Codex only</option>
+                <option value="claude" disabled={agentDependencies?.claude.available === false}>Claude only</option>
+              </select>
+            </label>
+            <label>
+              <span>Loop limit</span>
+              <select value={maxIterations} onChange={(event) => setMaxIterations(Number(event.target.value))}>
+                {[2, 4, 6, 8].map((value) => <option key={value} value={value}>{value} iterations</option>)}
+              </select>
+            </label>
+            <button type="button" className="mission-start" disabled={!objective.trim()} onClick={startRun}>
+              <Icon name="play" size={14} />
+              Start run
+            </button>
+          </div>
+        </section>
+
+        {runs.length > 0 && (
+          <section className="mission-runs" aria-label="Runs">
+            <div className="mission-run-tabs" role="tablist" aria-label="Mission history">
+              {runs.slice(0, 5).map((run, index) => (
+                <button
+                  key={run.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={run.id === activeRun?.id}
+                  onClick={() => onSelectRun(run.id)}
+                >
+                  <span className={`mission-run-dot state-${run.state}`} />
+                  Run {runs.length - index}
+                </button>
+              ))}
+            </div>
+
+            {activeRun && progress && (
+              <div className="mission-run-detail">
+                <div className="mission-run-summary">
+                  <div>
+                    <span className="mission-eyebrow">{RUN_TEMPLATES.find((item) => item.id === activeRun.templateId)?.name}</span>
+                    <h2>{activeRun.objective}</h2>
+                  </div>
+                  <span className={`mission-run-state state-${activeRun.state}`}>{activeRun.state}</span>
+                </div>
+                <div className="mission-progress" aria-label={`${progress.percent}% verified`}>
+                  <span style={{ transform: `scaleX(${progress.percent / 100})` }} />
+                </div>
+                <div className="mission-progress-copy">
+                  <span>{progress.completed}/{progress.total} verified</span>
+                  <span>{progress.active} active</span>
+                  {progress.attention > 0 && <span className="needs-attention">{progress.attention} need attention</span>}
+                </div>
+
+                <div className="mission-task-list">
+                  {activeRun.tasks.map((task, index) => (
+                    <article key={task.id} className={`mission-task state-${task.state}`}>
+                      <span className="mission-task-index">{String(index + 1).padStart(2, '0')}</span>
+                      <div className="mission-task-copy">
+                        <div>
+                          <strong>{task.title}</strong>
+                          <span>{task.role} · {task.provider}</span>
+                        </div>
+                        {task.attention && <p>{task.attention.message}</p>}
+                        {task.state === 'queued' && <p>Waiting for {task.dependsOn.length} dependencies.</p>}
+                      </div>
+                      <div className="mission-task-actions">
+                        <span className={`mission-task-state state-${task.state}`}>{missionTaskLabel[task.state]}</span>
+                        {task.sessionId && (
+                          <button type="button" onClick={() => onOpenSession(task.sessionId!)}>Open</button>
+                        )}
+                        {task.state === 'ready' && !task.sessionId && (
+                          <button type="button" onClick={() => onDispatch(activeRun.id, task.id)}>Launch</button>
+                        )}
+                        {task.state === 'waiting' && (
+                          <button type="button" className="task-resolve" onClick={() => onResolve(activeRun.id, task.id)}>
+                            Verify
+                          </button>
+                        )}
+                        {(task.state === 'failed' || task.state === 'blocked') && task.attempt < task.maxAttempts && (
+                          <button type="button" onClick={() => onRetry(activeRun.id, task.id)}>Retry</button>
+                        )}
+                      </div>
+                    </article>
+                  ))}
+                </div>
+
+                {!['completed', 'cancelled'].includes(activeRun.state) && (
+                  <footer className="mission-run-footer">
+                    <span>Loop {activeRun.iteration + 1} of {activeRun.maxIterations}</span>
+                    <button type="button" onClick={() => onCancel(activeRun.id)}>Cancel run</button>
+                  </footer>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && !dialog.open) dialog.showModal();
+    if (!open && dialog.open) dialog.close();
+  }, [open]);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="shortcuts-dialog"
+      aria-label="Keyboard shortcuts"
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      onClose={onClose}
+    >
+      <div className="shortcuts-surface">
+        <header className="shortcuts-header">
+          <div className="shortcuts-title">
+            <span className="shortcuts-mark">
+              <Icon name="command" size={16} />
+            </span>
+            <span>
+              <strong>Keyboard shortcuts</strong>
+              <small>Navigate workspaces, panes, terminals, and prompts without leaving the keyboard.</small>
+            </span>
+          </div>
+          <button type="button" className="shortcuts-close" onClick={onClose} aria-label="Close shortcuts">
+            <Icon name="close" size={14} />
+          </button>
+        </header>
+
+        <div className="shortcuts-grid">
+          {shortcutGroups.map((group) => {
+            const sectionId = `shortcuts-${group.label.toLowerCase().replace(/\s+/g, '-')}`;
+            return (
+              <section key={group.label} className="shortcuts-section" aria-labelledby={sectionId}>
+                <div className="shortcuts-section-heading">
+                  <h2 id={sectionId}>{group.label}</h2>
+                  <span>{group.items.length}</span>
+                </div>
+                <div className="shortcuts-list">
+                  {group.items.map((item) => (
+                    <div key={`${group.label}-${item.description}`} className="shortcut-row">
+                      <ShortcutKeys keys={item.keys} />
+                      <p>{item.description}</p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+
+        <footer className="shortcuts-footer">
+          <p>Resize pane separators with the arrow keys; press <kbd>Enter</kbd> to balance adjacent panes.</p>
+          <button type="button" onClick={onClose}>
+            Close
+          </button>
+        </footer>
+      </div>
+    </dialog>
+  );
+}
+
 function StoppedSurface({ session, onRestart }: { session: Session; onRestart: () => void }) {
+  const processLabel = kindLabel[session.kind].toLocaleLowerCase();
   return (
     <div className="stopped-surface">
-      <code title={session.command}>{session.command}</code>
+      <span className="stopped-mark" aria-hidden="true">
+        <Icon name="terminal" size={18} />
+      </span>
+      <div className="stopped-copy">
+        <strong>Session stopped</strong>
+        <p>
+          {session.exitCode === undefined ? (
+            <>The {processLabel} process is no longer running.</>
+          ) : (
+            <>Exited with code <code>{session.exitCode}</code>.</>
+          )}
+        </p>
+      </div>
       <button type="button" onClick={onRestart}>
         <Icon name="restart" size={14} />
-        Restart
+        Restart session
       </button>
+    </div>
+  );
+}
+
+function TerminalLoadingSurface({ session }: { session: Session }) {
+  return (
+    <div
+      className="terminal-surface terminal-loading"
+      role="status"
+      aria-label={`Restoring ${session.title} terminal`}
+    >
+      <span className="terminal-loading-caret" aria-hidden="true" />
+      <span>
+        Restoring <strong>{session.title}</strong>…
+      </span>
     </div>
   );
 }
@@ -1483,12 +2124,14 @@ function TerminalSpeechControls({
   selection,
   searchOpen,
   onNotice,
+  onUseSelection,
 }: {
   session: Session;
   active: boolean;
   selection: string;
   searchOpen: boolean;
   onNotice: (message: string) => void;
+  onUseSelection: (action: 'ask' | 'improve', selection: string) => void;
 }) {
   const speechSupported =
     typeof window !== 'undefined' &&
@@ -1771,6 +2414,29 @@ function TerminalSpeechControls({
       aria-label="Text to speech controls"
       onClick={(event) => event.stopPropagation()}
     >
+      {isAgentSession(session) && hasSelection && (
+        <>
+          <button
+            type="button"
+            className="selection-agent-action"
+            onClick={() => onUseSelection('ask', selection)}
+            title="Ask about selected terminal output"
+          >
+            <Icon name="question" size={14} />
+            <span>Ask</span>
+          </button>
+          <button
+            type="button"
+            className="selection-agent-action selection-improve"
+            onClick={() => onUseSelection('improve', selection)}
+            title="Improve selected code"
+          >
+            <Icon name="sparkles" size={14} />
+            <span>Improve</span>
+          </button>
+          <span className="selection-actions-divider" aria-hidden="true" />
+        </>
+      )}
       <button
         type="button"
         className="speech-primary"
@@ -1863,9 +2529,141 @@ function TerminalSpeechControls({
   );
 }
 
+function sourceSelectionFromDocument(root: HTMLElement): SourceSelection | null {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+  const anchorNode = selection.anchorNode;
+  const focusNode = selection.focusNode;
+  if (!anchorNode || !focusNode || !root.contains(anchorNode) || !root.contains(focusNode)) return null;
+
+  const lineForNode = (node: Node) => {
+    const element = node instanceof Element ? node : node.parentElement;
+    return Number(element?.closest<HTMLElement>('[data-line]')?.dataset.line);
+  };
+  const anchorLine = lineForNode(anchorNode);
+  const focusLine = lineForNode(focusNode);
+  const text = selection.toString().trimEnd();
+  if (!text || !Number.isInteger(anchorLine) || !Number.isInteger(focusLine)) return null;
+  return {
+    text,
+    startLine: Math.min(anchorLine, focusLine),
+    endLine: Math.max(anchorLine, focusLine),
+  };
+}
+
+function SourceInspector({
+  preview,
+  agentAvailable,
+  onClose,
+  onUseSelection,
+}: {
+  preview: SourcePreview;
+  agentAvailable: boolean;
+  onClose: () => void;
+  onUseSelection: (action: 'ask' | 'improve', selection: SourceSelection) => void;
+}) {
+  const codeRef = useRef<HTMLOListElement | null>(null);
+  const lines = useMemo(() => preview.content.replace(/\r\n/g, '\n').split('\n'), [preview.content]);
+  const referencedSelection = useMemo<SourceSelection>(() => {
+    const startLine = Math.min(lines.length, Math.max(1, preview.line));
+    const endLine = Math.min(lines.length, Math.max(startLine, preview.endLine));
+    return {
+      text: lines.slice(startLine - 1, endLine).join('\n'),
+      startLine,
+      endLine,
+    };
+  }, [lines, preview.endLine, preview.line]);
+  const [selection, setSelection] = useState<SourceSelection>(referencedSelection);
+
+  useEffect(() => {
+    setSelection(referencedSelection);
+    const frame = requestAnimationFrame(() => {
+      codeRef.current
+        ?.querySelector<HTMLElement>(`[data-line="${referencedSelection.startLine}"]`)
+        ?.scrollIntoView({ block: 'center' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [preview.path, referencedSelection]);
+
+  const captureSelection = useCallback(() => {
+    if (!codeRef.current) return;
+    const next = sourceSelectionFromDocument(codeRef.current);
+    if (next) setSelection(next);
+  }, []);
+
+  const selectionLabel =
+    selection.startLine === selection.endLine
+      ? `Line ${selection.startLine}`
+      : `Lines ${selection.startLine}–${selection.endLine}`;
+
+  return (
+    <aside className="source-inspector" aria-label={`Source preview for ${preview.relativePath}`}>
+      <header className="source-inspector-header">
+        <span className="source-file-icon">
+          <Icon name="file" size={15} />
+        </span>
+        <span className="source-file-title" title={preview.path}>
+          <strong>{pathName(preview.relativePath)}</strong>
+          <small>{preview.relativePath}</small>
+        </span>
+        <button type="button" aria-label="Close source preview" title="Close source preview" onClick={onClose}>
+          <Icon name="close" size={14} />
+        </button>
+      </header>
+      <div className="source-inspector-meta">
+        <span>{sourceLanguage(preview.path) || 'text'}</span>
+        <span>{lines.length.toLocaleString()} lines</span>
+        <span className="source-selection-label">{selectionLabel}</span>
+      </div>
+      <ol
+        ref={codeRef}
+        className="source-code"
+        aria-label={`${preview.relativePath} source code`}
+        tabIndex={0}
+        onMouseUp={captureSelection}
+        onKeyUp={captureSelection}
+      >
+        {lines.map((line, index) => {
+          const lineNumber = index + 1;
+          const referenced = lineNumber >= preview.line && lineNumber <= preview.endLine;
+          return (
+            <li key={lineNumber} data-line={lineNumber} className={referenced ? 'referenced' : undefined}>
+              <span className="source-line-number" aria-hidden="true">{lineNumber}</span>
+              <code>{line || ' '}</code>
+            </li>
+          );
+        })}
+      </ol>
+      <footer className="source-actions">
+        <span>Select any code, then send it to the agent.</span>
+        <div>
+          <button
+            type="button"
+            disabled={!agentAvailable || !selection.text.trim()}
+            onClick={() => onUseSelection('ask', selection)}
+          >
+            <Icon name="question" size={14} />
+            Ask
+          </button>
+          <button
+            type="button"
+            className="source-improve"
+            disabled={!agentAvailable || !selection.text.trim()}
+            onClick={() => onUseSelection('improve', selection)}
+          >
+            <Icon name="sparkles" size={14} />
+            Improve
+          </button>
+        </div>
+      </footer>
+    </aside>
+  );
+}
+
 function TerminalSurface({
   session,
   active,
+  appTheme,
   onActivate,
   onStarted,
   onExit,
@@ -1873,18 +2671,21 @@ function TerminalSurface({
   onAgentSubmitted,
   onAgentReady,
   onAgentKindChange,
+  onCwdChange,
   onActivity,
   onDropNotice,
 }: {
   session: Session;
   active: boolean;
+  appTheme: AppTheme;
   onActivate: () => void;
   onStarted: (sessionId: string, pid: number, cwd: string) => void;
-  onExit: (sessionId: string, exitCode: number) => void;
+  onExit: (sessionId: string, exitCode: number, title: string) => void;
   onStopped: (sessionId: string) => void;
   onAgentSubmitted: (sessionId: string) => void;
   onAgentReady: (sessionId: string) => void;
   onAgentKindChange: (sessionId: string, kind: SessionKind) => void;
+  onCwdChange: (sessionId: string, cwd: string) => void;
   onActivity: (sessionId: string, timestamp: number) => void;
   onDropNotice: (message: string) => void;
 }) {
@@ -1903,6 +2704,7 @@ function TerminalSurface({
   const terminalTitleRef = useRef('');
   const agentBusySignalRef = useRef(false);
   const lastActivityNoticeRef = useRef(0);
+  const lastLocalInputAtRef = useRef(0);
   const agentTrackingRef = useRef(isAgentSession(session));
   const [promptDraft, setPromptDraft] = useState('');
   const [attachedFiles, setAttachedFiles] = useState<DroppedFileReference[]>([]);
@@ -1911,14 +2713,71 @@ function TerminalSurface({
   const [submittingPrompt, setSubmittingPrompt] = useState(false);
   const [promptError, setPromptError] = useState('');
   const [promptExpanded, setPromptExpanded] = useState(false);
+  const [agentInputMode, setAgentInputMode] = useState<'relay' | 'terminal'>('relay');
   const expandedPromptRef = useRef<HTMLTextAreaElement | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [terminalSelection, setTerminalSelection] = useState('');
+  const [sourcePreview, setSourcePreview] = useState<SourcePreview | null>(null);
+  const openFileReferenceRef = useRef<(reference: TerminalFileReference) => void>(() => undefined);
   const sessionRef = useRef(session);
   sessionRef.current = session;
   agentTrackingRef.current = isAgentSession(session);
   activeRef.current = active;
+
+  openFileReferenceRef.current = (reference) => {
+    const readFileReference = window.relay?.readFileReference;
+    if (!readFileReference) {
+      onDropNotice('Restart Relay to enable source previews.');
+      return;
+    }
+    void readFileReference({ terminalId: sessionRef.current.id, ...reference })
+      .then((preview) => {
+        setSourcePreview(preview);
+        onDropNotice(`Opened ${preview.relativePath} at line ${preview.line}.`);
+      })
+      .catch((error: unknown) => {
+        onDropNotice(error instanceof Error ? error.message : 'Relay could not open that file reference.');
+      });
+  };
+
+  const useSourceSelection = useCallback(
+    (action: 'ask' | 'improve', selection: SourceSelection) => {
+      if (!sourcePreview) return;
+      const selectedCode = selection.text.slice(0, 30_000);
+      const lines =
+        selection.startLine === selection.endLine
+          ? `line ${selection.startLine}`
+          : `lines ${selection.startLine}-${selection.endLine}`;
+      const fence = selectedCode.includes('```') ? '````' : '```';
+      const codeContext = `${fence}${sourceLanguage(sourcePreview.path)}\n${selectedCode}\n${fence}`;
+      const nextPrompt =
+        action === 'ask'
+          ? `I have a question about \`${sourcePreview.relativePath}\` at ${lines}.\n\n${codeContext}\n\nQuestion: `
+          : `Improve \`${sourcePreview.relativePath}\` at ${lines}. Make the change in the file while preserving the surrounding behavior. Focus on correctness, clarity, and maintainability.\n\n${codeContext}`;
+      setPromptDraft((current) => (current.trim() ? `${current.trimEnd()}\n\n${nextPrompt}` : nextPrompt));
+      setPromptExpanded(true);
+      onDropNotice(`${action === 'ask' ? 'Question' : 'Improvement'} context added from ${sourcePreview.relativePath}.`);
+    },
+    [onDropNotice, sourcePreview],
+  );
+
+  const useTerminalSelection = useCallback(
+    (action: 'ask' | 'improve', selection: string) => {
+      const selectedText = selection.trim().slice(0, 30_000);
+      if (!selectedText) return;
+      const fence = selectedText.includes('```') ? '````' : '```';
+      const context = `${fence}\n${selectedText}\n${fence}`;
+      const nextPrompt =
+        action === 'ask'
+          ? `I have a question about this selected agent output:\n\n${context}\n\nQuestion: `
+          : `Improve the code in this selected agent output. Identify the relevant workspace file, make the change there, and preserve the surrounding behavior.\n\n${context}`;
+      setPromptDraft((current) => (current.trim() ? `${current.trimEnd()}\n\n${nextPrompt}` : nextPrompt));
+      setPromptExpanded(true);
+      onDropNotice(`${action === 'ask' ? 'Question' : 'Improvement'} context added from the terminal selection.`);
+    },
+    [onDropNotice],
+  );
 
   const adjustFontSize = useCallback((delta: number | null) => {
     const terminal = terminalRef.current;
@@ -1988,7 +2847,7 @@ function TerminalSurface({
       return;
     }
     clearReadyTimer();
-    readyTimerRef.current = window.setTimeout(() => {
+    const runReadyCheck = () => {
       readyTimerRef.current = null;
       if (
         !waitingForAgentRef.current ||
@@ -1997,9 +2856,18 @@ function TerminalSurface({
       ) {
         return;
       }
+      const screen = terminalRef.current ? terminalScreenSnapshot(terminalRef.current) : '';
+      if (terminalScreenShowsAgentWorking(sessionRef.current.kind, screen)) {
+        // The screen went quiet but the busy hint is still visible, so the
+        // agent is mid-turn. Keep polling instead of settling into
+        // "Needs input".
+        readyTimerRef.current = window.setTimeout(runReadyCheck, AGENT_READY_IDLE_MS);
+        return;
+      }
       waitingForAgentRef.current = false;
       onAgentReady(sessionRef.current.id);
-    }, AGENT_READY_IDLE_MS);
+    };
+    readyTimerRef.current = window.setTimeout(runReadyCheck, AGENT_READY_IDLE_MS);
   }, [clearReadyTimer, onAgentReady]);
 
   const syncAgentTracking = useCallback(
@@ -2099,7 +2967,7 @@ function TerminalSurface({
         return;
       }
 
-      if (isAgentSession(sessionRef.current)) {
+      if (isAgentSession(sessionRef.current) && agentInputMode === 'relay') {
         setAttachedFiles((current) => {
           const paths = new Set(current.map((file) => file.path));
           return [...current, ...references.filter((file) => !paths.has(file.path))];
@@ -2120,10 +2988,12 @@ function TerminalSurface({
       terminal.paste(`${pastedPaths} `);
       terminal.focus();
       onDropNotice(
-        `${references.length} safely quoted ${references.length === 1 ? 'path' : 'paths'} pasted into ${sessionRef.current.title}.`,
+        `${references.length} safely quoted ${references.length === 1 ? 'path' : 'paths'} pasted into ${
+          isAgentSession(sessionRef.current) ? `${sessionRef.current.title}'s CLI input` : sessionRef.current.title
+        }.`,
       );
     },
-    [onActivate, onDropNotice],
+    [agentInputMode, onActivate, onDropNotice],
   );
 
   const handleFinderDragEnter = useCallback(
@@ -2169,30 +3039,7 @@ function TerminalSurface({
       lineHeight: 1.45,
       letterSpacing: 0.1,
       scrollback: 5000,
-      theme: {
-        background: '#191813',
-        foreground: '#f6f0df',
-        cursor: '#dd9a74',
-        cursorAccent: '#24140d',
-        selectionBackground: '#5a5547',
-        selectionForeground: '#fff7e6',
-        black: '#1b1a15',
-        red: '#e88a78',
-        green: '#ece2ca',
-        yellow: '#e8c684',
-        blue: '#cbbf9f',
-        magenta: '#dd9a74',
-        cyan: '#b89f87',
-        white: '#f6f0df',
-        brightBlack: '#8d846d',
-        brightRed: '#eda393',
-        brightGreen: '#f3ead5',
-        brightYellow: '#eed4a0',
-        brightBlue: '#e1d5b6',
-        brightMagenta: '#e2a981',
-        brightCyan: '#d3bba4',
-        brightWhite: '#fff7e6',
-      },
+      theme: terminalTheme(appTheme, session.kind),
     });
     const fit = new FitAddon();
     terminal.loadAddon(fit);
@@ -2209,6 +3056,33 @@ function TerminalSurface({
       }),
     );
     terminal.open(containerRef.current);
+    const fileLinkDisposable = terminal.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        const line = terminal.buffer.active.getLine(bufferLineNumber - 1)?.translateToString(true) ?? '';
+        const references = terminalFileReferences(line);
+        callback(
+          references.length > 0
+            ? references.map((reference) => ({
+                range: {
+                  start: { x: reference.start + 1, y: bufferLineNumber },
+                  end: { x: reference.start + reference.length, y: bufferLineNumber },
+                },
+                text: reference.text,
+                decorations: { pointerCursor: true, underline: true },
+                activate(event: MouseEvent) {
+                  event.preventDefault();
+                  openFileReferenceRef.current({
+                    path: reference.path,
+                    ...(reference.line ? { line: reference.line } : {}),
+                    ...(reference.endLine ? { endLine: reference.endLine } : {}),
+                    ...(reference.column ? { column: reference.column } : {}),
+                  });
+                },
+              }))
+            : undefined,
+        );
+      },
+    });
     let webgl: WebglAddon | null = null;
     try {
       webgl = new WebglAddon();
@@ -2252,7 +3126,7 @@ function TerminalSurface({
     const writeIncomingData = (data: string) => {
       markActivity();
       terminal.write(data, () => {
-        if (!agentTrackingRef.current || !waitingForAgentRef.current) return;
+        if (!agentTrackingRef.current) return;
 
         // Interactive agent TUIs keep sending cursor movement and redraw
         // sequences while idle. Only a visible screen change represents agent
@@ -2261,6 +3135,18 @@ function TerminalSurface({
         const nextScreen = terminalScreenSnapshot(terminal);
         if (nextScreen === lastAgentScreenRef.current) return;
         lastAgentScreenRef.current = nextScreen;
+
+        if (!waitingForAgentRef.current) {
+          // A quiet stretch mid-turn (long think, slow tool call) can settle
+          // the session into "Needs input" while the agent is still working.
+          // Fresh output that isn't the echo of local typing means the agent
+          // is actually running, so repair the state instead of leaving it
+          // stuck until the next keystroke.
+          if (Date.now() - lastLocalInputAtRef.current < LOCAL_ECHO_GRACE_MS) return;
+          waitingForAgentRef.current = true;
+          onAgentSubmitted(sessionRef.current.id);
+        }
+
         sawAgentOutputRef.current = true;
         scheduleAgentReadyCheck();
       });
@@ -2309,15 +3195,20 @@ function TerminalSurface({
       syncAgentTracking(kind);
       if (kind !== sessionRef.current.kind) onAgentKindChange(sessionRef.current.id, kind);
     });
+    const removeCwdListener = window.relay?.onTerminalCwd(({ id, cwd }) => {
+      if (id !== session.id || cwd === sessionRef.current.cwd) return;
+      onCwdChange(sessionRef.current.id, cwd);
+    });
     const removeExitListener = window.relay?.onTerminalExit(({ id, exitCode }) => {
       if (id !== session.id) return;
       terminal.writeln('');
       terminal.writeln(exitCode === 0 ? '[process completed]' : `[process exited with code ${exitCode}]`);
-      onExit(session.id, exitCode);
+      onExit(session.id, exitCode, sessionRef.current.title);
     });
 
     const dataDisposable = terminal.onData((data) => {
       markActivity();
+      lastLocalInputAtRef.current = Date.now();
       if (agentTrackingRef.current && (data.includes('\r') || data.includes('\n'))) {
         markAgentSubmitted();
       }
@@ -2385,7 +3276,9 @@ function TerminalSurface({
         .catch((error: Error) => {
           if (disposed) return;
           terminal.writeln(`Failed to connect terminal: ${error.message}`);
-          if (sessionRef.current.state === 'starting') onExit(session.id, 1);
+          if (sessionRef.current.state === 'starting') {
+            onExit(session.id, 1, sessionRef.current.title);
+          }
           else onStopped(session.id);
         });
     }
@@ -2410,8 +3303,10 @@ function TerminalSurface({
       resizeDisposable.dispose();
       selectionDisposable.dispose();
       titleDisposable.dispose();
+      fileLinkDisposable.dispose();
       removeDataListener?.();
       removeProcessListener?.();
+      removeCwdListener?.();
       removeExitListener?.();
       window.relay?.detachTerminal(session.id);
       terminal.dispose();
@@ -2429,6 +3324,7 @@ function TerminalSurface({
     markActivity,
     markAgentSubmitted,
     onAgentKindChange,
+    onCwdChange,
     onActivity,
     onAgentSubmitted,
     onExit,
@@ -2438,6 +3334,10 @@ function TerminalSurface({
     session.id,
     syncAgentTracking,
   ]);
+
+  useEffect(() => {
+    if (terminalRef.current) terminalRef.current.options.theme = terminalTheme(appTheme, session.kind);
+  }, [appTheme, session.kind]);
 
   useEffect(() => {
     if (active) terminalRef.current?.focus();
@@ -2450,7 +3350,7 @@ function TerminalSurface({
     if (!pane) return;
     const focusTerminal = (event: Event) => {
       const target = event.target;
-      if (target instanceof Element && target.closest('.editable-prompt, .prompt-editor')) return;
+      if (target instanceof Element && target.closest('.editable-prompt, .prompt-editor, .source-inspector')) return;
       if (target instanceof Element && target.closest('.rename-input, .rename-trigger')) return;
       if (target instanceof Element && target.closest('button, input, textarea')) return;
       terminalRef.current?.focus();
@@ -2467,6 +3367,12 @@ function TerminalSurface({
       if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
       if (document.querySelector('dialog[open]')) return;
       const key = event.key.toLowerCase();
+      if (key === 'e' && event.shiftKey && isAgentSession(sessionRef.current)) {
+        event.preventDefault();
+        setAgentInputMode('relay');
+        setPromptExpanded(true);
+        return;
+      }
       if (key === 'f' && !event.shiftKey) {
         event.preventDefault();
         setSearchOpen(true);
@@ -2495,69 +3401,88 @@ function TerminalSurface({
     return () => window.removeEventListener('keydown', handleKeys);
   }, [adjustFontSize]);
 
+  const relayInputActive = active && isAgentSession(session) && agentInputMode === 'relay';
+
   return (
     <div
-      className={`terminal-surface ${fileDropActive ? 'file-drop-active' : ''}`}
+      className={`terminal-surface ${fileDropActive ? 'file-drop-active' : ''} ${
+        relayInputActive ? 'relay-input-active' : ''
+      } ${sourcePreview ? 'source-preview-active' : ''}`}
       onDragEnter={handleFinderDragEnter}
       onDragOver={handleFinderDragOver}
       onDragLeave={handleFinderDragLeave}
       onDrop={handleFinderDrop}
     >
-      <div className="xterm-host" ref={containerRef} />
-      <TerminalSpeechControls
-        session={session}
-        active={active}
-        selection={terminalSelection}
-        searchOpen={searchOpen}
-        onNotice={onDropNotice}
-      />
-      {searchOpen && (
-        <div className="terminal-search" role="search" aria-label={`Find in ${session.title}`}>
-          <Icon name="search" size={14} />
-          <input
-            ref={searchInputRef}
-            value={searchQuery}
-            placeholder="Find in terminal"
-            autoComplete="off"
-            spellCheck={false}
-            aria-label="Search terminal output"
-            onChange={(event) => {
-              setSearchQuery(event.target.value);
-              runSearch(event.target.value, 'next', true);
+      <div className={`terminal-stage ${sourcePreview ? 'has-source-preview' : ''}`}>
+        <div className="xterm-host" ref={containerRef} />
+        {relayInputActive && <div className="agent-cli-input-mask" aria-hidden="true" />}
+        <TerminalSpeechControls
+          session={session}
+          active={active}
+          selection={terminalSelection}
+          searchOpen={searchOpen}
+          onNotice={onDropNotice}
+          onUseSelection={useTerminalSelection}
+        />
+        {searchOpen && (
+          <div className="terminal-search" role="search" aria-label={`Find in ${session.title}`}>
+            <Icon name="search" size={14} />
+            <input
+              ref={searchInputRef}
+              value={searchQuery}
+              placeholder="Find in terminal"
+              autoComplete="off"
+              spellCheck={false}
+              aria-label="Search terminal output"
+              onChange={(event) => {
+                setSearchQuery(event.target.value);
+                runSearch(event.target.value, 'next', true);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  runSearch(searchQuery, event.shiftKey ? 'previous' : 'next');
+                }
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  closeSearch();
+                }
+              }}
+            />
+            <button
+              type="button"
+              aria-label="Previous match"
+              title="Previous match (Shift+↵)"
+              onClick={() => runSearch(searchQuery, 'previous')}
+            >
+              <Icon name="chevron" size={13} className="rotate-up" />
+            </button>
+            <button
+              type="button"
+              aria-label="Next match"
+              title="Next match (↵)"
+              onClick={() => runSearch(searchQuery, 'next')}
+            >
+              <Icon name="chevron" size={13} className="rotate-down" />
+            </button>
+            <button type="button" aria-label="Close search" title="Close (Esc)" onClick={closeSearch}>
+              <Icon name="close" size={13} />
+            </button>
+          </div>
+        )}
+        {sourcePreview && (
+          <SourceInspector
+            preview={sourcePreview}
+            agentAvailable={isAgentSession(session)}
+            onClose={() => {
+              setSourcePreview(null);
+              requestAnimationFrame(() => terminalRef.current?.focus());
             }}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault();
-                runSearch(searchQuery, event.shiftKey ? 'previous' : 'next');
-              }
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                closeSearch();
-              }
-            }}
+            onUseSelection={useSourceSelection}
           />
-          <button
-            type="button"
-            aria-label="Previous match"
-            title="Previous match (Shift+↵)"
-            onClick={() => runSearch(searchQuery, 'previous')}
-          >
-            <Icon name="chevron" size={13} className="rotate-up" />
-          </button>
-          <button
-            type="button"
-            aria-label="Next match"
-            title="Next match (↵)"
-            onClick={() => runSearch(searchQuery, 'next')}
-          >
-            <Icon name="chevron" size={13} className="rotate-down" />
-          </button>
-          <button type="button" aria-label="Close search" title="Close (Esc)" onClick={closeSearch}>
-            <Icon name="close" size={13} />
-          </button>
-        </div>
-      )}
-      {active && isAgentSession(session) && (
+        )}
+      </div>
+      {relayInputActive && (
         <form
           className="editable-prompt"
           onSubmit={(event) => {
@@ -2595,7 +3520,8 @@ function TerminalSurface({
             value={promptDraft}
             aria-label={`Message ${session.title}`}
             placeholder="Ask for a change, paste an error, or describe the next step…"
-            rows={1}
+            maxLength={MAX_PROMPT_LENGTH}
+            rows={2}
             onChange={(event) => {
               setPromptDraft(event.target.value);
               if (promptError) setPromptError('');
@@ -2616,6 +3542,19 @@ function TerminalSurface({
           </span>
           <button
             type="button"
+            className="prompt-terminal-toggle"
+            aria-label={`Show ${session.title} CLI input`}
+            title="Show native CLI input"
+            onClick={() => {
+              setPromptExpanded(false);
+              setAgentInputMode('terminal');
+              requestAnimationFrame(() => terminalRef.current?.focus());
+            }}
+          >
+            <Icon name="terminal" size={14} />
+          </button>
+          <button
+            type="button"
             className="prompt-expand"
             aria-label={`Expand editor for ${session.title}`}
             title="Expand editor (⇧⌘E)"
@@ -2626,14 +3565,37 @@ function TerminalSurface({
           <button
             type="submit"
             disabled={(!promptDraft.trim() && attachedFiles.length === 0) || submittingPrompt}
-            aria-label={`Send message to ${session.title}`}
+            aria-label={submittingPrompt ? `Sending message to ${session.title}` : `Send message to ${session.title}`}
+            aria-busy={submittingPrompt || undefined}
           >
             <span>{submittingPrompt ? 'Sending…' : 'Send'}</span>
-            <Icon name="send" size={14} />
+            {submittingPrompt ? (
+              <span className="prompt-send-progress" aria-hidden="true" />
+            ) : (
+              <Icon name="send" size={14} />
+            )}
           </button>
         </form>
       )}
-      {active && isAgentSession(session) && promptExpanded && (
+      {active && isAgentSession(session) && agentInputMode === 'terminal' && (
+        <div className="native-agent-input-bar">
+          <span>
+            <Icon name="terminal" size={13} />
+            CLI input visible
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setAgentInputMode('relay');
+              requestAnimationFrame(() => promptRef.current?.focus());
+            }}
+          >
+            <Icon name="sparkles" size={13} />
+            Use Relay input
+          </button>
+        </div>
+      )}
+      {active && isAgentSession(session) && agentInputMode === 'relay' && promptExpanded && (
         <div className="prompt-editor" role="dialog" aria-label={`Compose message to ${session.title}`}>
           <header className="prompt-editor-bar">
             <Icon name="sparkles" size={15} />
@@ -2652,7 +3614,8 @@ function TerminalSurface({
               ref={expandedPromptRef}
               value={promptDraft}
               aria-label={`Message ${session.title}`}
-              placeholder="Write the whole prompt here — headings, steps, pasted logs. Enter adds a line like a doc."
+              placeholder="Write a detailed instruction. Markdown, pasted logs, and line breaks are welcome."
+              maxLength={MAX_PROMPT_LENGTH}
               spellCheck
               onChange={(event) => {
                 setPromptDraft(event.target.value);
@@ -2680,11 +3643,16 @@ function TerminalSurface({
               type="button"
               className="prompt-editor-send"
               disabled={(!promptDraft.trim() && attachedFiles.length === 0) || submittingPrompt}
-              aria-label={`Send message to ${session.title}`}
+              aria-label={submittingPrompt ? `Sending message to ${session.title}` : `Send message to ${session.title}`}
+              aria-busy={submittingPrompt || undefined}
               onClick={() => void sendPromptDraft()}
             >
               <span>{submittingPrompt ? 'Sending…' : 'Send'}</span>
-              <Icon name="send" size={14} />
+              {submittingPrompt ? (
+                <span className="prompt-send-progress" aria-hidden="true" />
+              ) : (
+                <Icon name="send" size={14} />
+              )}
             </button>
           </footer>
         </div>
@@ -2711,7 +3679,7 @@ function TerminalSurface({
 function App() {
   const [initialWorkspace] = useState<string | undefined>(() => {
     try {
-      return window.localStorage.getItem('relay.workspace') || undefined;
+      return window.localStorage.getItem(WORKSPACE_STORAGE_KEY) || undefined;
     } catch {
       return undefined;
     }
@@ -2776,7 +3744,7 @@ function App() {
     })),
     [updateActiveWorkspace],
   );
-  const setArrangement = useCallback<React.Dispatch<React.SetStateAction<'custom' | SplitDirection>>>(
+  const setArrangement = useCallback<React.Dispatch<React.SetStateAction<PaneArrangement>>>(
     (action) => updateActiveWorkspace((workspace) => ({
       ...workspace,
       arrangement: resolveStateAction(action, workspace.arrangement),
@@ -2790,16 +3758,31 @@ function App() {
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [commandOpen, setCommandOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [missionOpen, setMissionOpen] = useState(false);
+  const [goalRuns, setGoalRuns] = useState<GoalRun[]>(storedGoalRuns);
+  const [activeRunId, setActiveRunId] = useState<string | null>(() => storedGoalRuns()[0]?.id ?? null);
+  const [missionPrompts, setMissionPrompts] = useState<Record<string, string>>({});
   const [commandQuery, setCommandQuery] = useState('');
   const [announcement, setAnnouncement] = useState('');
   const [activityClock, setActivityClock] = useState(Date.now());
   const [notificationsEnabled, setNotificationsEnabled] = useState(storedNotificationPreference);
   const [agentDependencies, setAgentDependencies] = useState<AgentDependencies | null>(null);
+  const [appTheme, setAppTheme] = useState<AppTheme>(storedTheme);
+  const [railCollapsed, setRailCollapsed] = useState(storedRailCollapsed);
+  const [mobileRailOpen, setMobileRailOpen] = useState(false);
+  const [collapsedSessionGroups, setCollapsedSessionGroups] = useState<Set<SessionGroupKey>>(
+    storedCollapsedSessionGroups,
+  );
   const draggedPaneRef = useRef<string | null>(null);
   const paneDeckRef = useRef<HTMLElement | null>(null);
   const paneResizeRef = useRef<PaneResizeSession | null>(null);
   const previousSessionStatesRef = useRef<Map<string, SessionState>>(new Map());
   const notificationTrackingReadyRef = useRef(false);
+  const activeSession = useMemo(() => {
+    const pane = panes.find((item) => item.id === activePane);
+    return sessions.find((session) => session.id === pane?.sessionId) ?? sessions[0];
+  }, [activePane, panes, sessions]);
 
   useEffect(() => {
     if (!window.relay) return;
@@ -2853,9 +3836,102 @@ function App() {
   }, [activeWorkspaceId, hydrated, paneResize, workspaces]);
 
   useEffect(() => {
+    try {
+      if (activeWorkspace.workspacePath) {
+        window.localStorage.setItem(WORKSPACE_STORAGE_KEY, activeWorkspace.workspacePath);
+      } else {
+        window.localStorage.removeItem(WORKSPACE_STORAGE_KEY);
+      }
+    } catch {
+      // Persistence is optional; the active workspace still changes for this run.
+    }
+  }, [activeWorkspace.workspacePath]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, appTheme);
+    } catch {
+      // Persistence is optional; the chosen theme still applies for this run.
+    }
+  }, [appTheme]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(RAIL_COLLAPSED_STORAGE_KEY, String(railCollapsed));
+    } catch {
+      // Persistence is optional; the rail still changes for this run.
+    }
+  }, [railCollapsed]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(RUNS_STORAGE_KEY, JSON.stringify(goalRuns.slice(0, 20)));
+    } catch {
+      // Mission history is a convenience; active terminals remain usable.
+    }
+  }, [goalRuns]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        COLLAPSED_GROUPS_STORAGE_KEY,
+        JSON.stringify([...collapsedSessionGroups]),
+      );
+    } catch {
+      // Persistence is optional; disclosure state still applies for this run.
+    }
+  }, [collapsedSessionGroups]);
+
+  useEffect(() => {
+    let followupFrame = 0;
+    const layoutFrame = requestAnimationFrame(() => {
+      followupFrame = requestAnimationFrame(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+    });
+    return () => {
+      cancelAnimationFrame(layoutFrame);
+      cancelAnimationFrame(followupFrame);
+    };
+  }, [focusMode, layout, railCollapsed]);
+
+  useEffect(() => {
     const interval = window.setInterval(() => setActivityClock(Date.now()), 30_000);
     return () => window.clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    if (!hydrated || !window.relay?.getGitBranch || !activeSession) return;
+    const sessionId = activeSession.id;
+    const cwd = activeSession.cwd ?? workspacePath;
+    if (!cwd) return;
+
+    let cancelled = false;
+    void window.relay
+      .getGitBranch(cwd)
+      .then((branch) => {
+        if (cancelled) return;
+        const nextBranch = branch ?? 'local';
+        setSessions((items) =>
+          items.map((session) =>
+            session.id === sessionId && session.branch !== nextBranch
+              ? { ...session, branch: nextBranch }
+              : session,
+          ),
+        );
+      })
+      .catch((error: Error) => console.error('Failed to inspect Git branch', error));
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activityClock, activeSession?.cwd, activeSession?.id, hydrated, workspacePath]);
+
+  useEffect(() => {
+    if (!announcement) return;
+    const timeout = window.setTimeout(() => setAnnouncement(''), 3600);
+    return () => window.clearTimeout(timeout);
+  }, [announcement]);
 
   useEffect(() => {
     paneResizeRef.current = null;
@@ -2864,10 +3940,6 @@ function App() {
 
   const { paneRects, splitHandles } = useMemo(() => getLayoutGeometry(layout), [layout]);
 
-  const activeSession = useMemo(() => {
-    const pane = panes.find((item) => item.id === activePane);
-    return sessions.find((session) => session.id === pane?.sessionId) ?? sessions[0];
-  }, [activePane, panes, sessions]);
   const sessionGroups = useMemo<SessionGroup[]>(() => {
     const recentFirst = [...sessions].sort(
       (first, second) => second.lastActivityAt - first.lastActivityAt,
@@ -2876,15 +3948,18 @@ function App() {
       { key: 'needs-input', label: 'Needs input', sessions: [] },
       { key: 'failed', label: 'Failed', sessions: [] },
       { key: 'working', label: 'Working', sessions: [] },
-      { key: 'other', label: 'Other sessions', sessions: [] },
+      { key: 'other', label: 'Local sessions', sessions: [] },
     ];
     const groupByKey = new Map(groups.map((group) => [group.key, group]));
     recentFirst.forEach((session) => groupByKey.get(sessionGroupKey(session))?.sessions.push(session));
-    return groups.filter((group) => group.key !== 'other' || group.sessions.length > 0);
+    return groups.filter((group) => group.sessions.length > 0);
   }, [sessions]);
   const railSessions = useMemo(
-    () => sessionGroups.flatMap((group) => group.sessions),
-    [sessionGroups],
+    () =>
+      sessionGroups
+        .filter((group) => !collapsedSessionGroups.has(group.key))
+        .flatMap((group) => group.sessions),
+    [collapsedSessionGroups, sessionGroups],
   );
   const attentionCount = useMemo(
     () =>
@@ -2893,6 +3968,47 @@ function App() {
         .reduce((total, group) => total + group.sessions.length, 0),
     [sessionGroups],
   );
+  const workspaceGoalRuns = useMemo(
+    () => goalRuns.filter((run) => run.workspaceId === activeWorkspaceId),
+    [activeWorkspaceId, goalRuns],
+  );
+  const activeGoalRun =
+    workspaceGoalRuns.find((run) => run.id === activeRunId) ?? workspaceGoalRuns[0];
+  const missionAttentionCount = workspaceGoalRuns.reduce(
+    (total, run) => total + selectRunProgress(run).attention,
+    0,
+  );
+  const previousSessionGroupsRef = useRef<Map<string, SessionGroupKey> | null>(null);
+  const previousSessionGroupWorkspaceRef = useRef(activeWorkspaceId);
+
+  useEffect(() => {
+    const nextGroups = new Map(sessions.map((session) => [session.id, sessionGroupKey(session)]));
+    const workspaceChanged = previousSessionGroupWorkspaceRef.current !== activeWorkspaceId;
+
+    if (!hydrated || previousSessionGroupsRef.current === null || workspaceChanged) {
+      previousSessionGroupsRef.current = hydrated ? nextGroups : null;
+      previousSessionGroupWorkspaceRef.current = activeWorkspaceId;
+      return;
+    }
+
+    const revealedGroups = new Set<SessionGroupKey>();
+    nextGroups.forEach((groupKey, sessionId) => {
+      if (previousSessionGroupsRef.current?.get(sessionId) !== groupKey) {
+        revealedGroups.add(groupKey);
+      }
+    });
+
+    previousSessionGroupsRef.current = nextGroups;
+    if (revealedGroups.size === 0) return;
+
+    setCollapsedSessionGroups((current) => {
+      if (![...revealedGroups].some((groupKey) => current.has(groupKey))) return current;
+      const next = new Set(current);
+      revealedGroups.forEach((groupKey) => next.delete(groupKey));
+      return next;
+    });
+  }, [activeWorkspaceId, hydrated, sessions]);
+
   const stoppedCount = useMemo(
     () => sessions.filter((session) => session.state === 'stopped').length,
     [sessions],
@@ -2902,8 +4018,26 @@ function App() {
 
   const openCommandCenter = useCallback(() => {
     setCommandQuery('');
+    setShortcutsOpen(false);
+    setMissionOpen(false);
     setCommandOpen(true);
   }, []);
+
+  const openShortcuts = useCallback(() => {
+    setCommandOpen(false);
+    setMissionOpen(false);
+    setShortcutsOpen(true);
+  }, []);
+
+  const openMissionControl = useCallback(() => {
+    setCommandOpen(false);
+    setShortcutsOpen(false);
+    setMobileRailOpen(false);
+    setActiveRunId((current) =>
+      workspaceGoalRuns.some((run) => run.id === current) ? current : workspaceGoalRuns[0]?.id ?? null,
+    );
+    setMissionOpen(true);
+  }, [workspaceGoalRuns]);
 
   const startRenaming = useCallback((session: Session) => {
     setRenamingSessionId(session.id);
@@ -2930,8 +4064,12 @@ function App() {
 
   const addPane = useCallback(
     (launcher: Launcher = launchers[0]) => {
-      const count = sessions.filter((item) => item.kind === launcher.kind).length + 1;
-      const session = createSession(launcher.kind, `${launcher.title} ${count}`, launcher.command, workspacePath);
+      const session = createSession(
+        launcher.kind,
+        nextSessionTitle(launcher, sessions),
+        launcher.command,
+        workspacePath,
+      );
       const paneId = `pane-${crypto.randomUUID()}`;
       setSessions((items) => [...items, session]);
       setPanes((items) => [...items, { id: paneId, sessionId: session.id }]);
@@ -2939,13 +4077,21 @@ function App() {
         const targetPaneId = layoutContainsPane(current, activePane)
           ? activePane
           : paneIdsInLayout(current).at(-1)!;
-        return insertPaneAtTarget(current, targetPaneId, paneId, 'horizontal', false);
+        // Split the active pane along its longer axis. Repeating one fixed
+        // direction makes a busy workspace devolve into unusably thin panes;
+        // this keeps terminals, titles, and the agent composer readable as
+        // sessions accumulate.
+        const targetRect = paneRects.get(targetPaneId);
+        const splitDirection =
+          targetRect && targetRect.height > targetRect.width ? 'vertical' : 'horizontal';
+        return insertPaneAtTarget(current, targetPaneId, paneId, splitDirection, false);
       });
       setArrangement('custom');
       setActivePane(paneId);
       setAnnouncement(`${session.title} started.`);
+      return { session, paneId };
     },
-    [activePane, activeWorkspaceId, sessions, workspacePath],
+    [activePane, activeWorkspaceId, paneRects, sessions, workspacePath],
   );
 
   const selectWorkspace = useCallback((workspaceId: string) => {
@@ -2959,16 +4105,13 @@ function App() {
     setDropTarget(null);
     draggedPaneRef.current = null;
     setCommandOpen(false);
+    setShortcutsOpen(false);
     setCommandQuery('');
-    try {
-      if (nextWorkspace.workspacePath) {
-        window.localStorage.setItem('relay.workspace', nextWorkspace.workspacePath);
-      }
-    } catch {
-      // The active project is still switched for this run.
-    }
+    const nextWorkspaceName = nextWorkspace.workspacePath
+      ? pathName(nextWorkspace.workspacePath)
+      : 'Local workspace';
     setAnnouncement(
-      `${pathName(nextWorkspace.workspacePath)} opened with ${nextWorkspace.sessions.length} ${
+      `${nextWorkspaceName} opened with ${nextWorkspace.sessions.length} ${
         nextWorkspace.sessions.length === 1 ? 'terminal' : 'terminals'
       }.`,
     );
@@ -2979,7 +4122,15 @@ function App() {
       setAnnouncement('Folder selection is available in the Relay desktop app.');
       return;
     }
-    const folder = await window.relay.chooseFolder();
+    let folder: string | null;
+    try {
+      folder = await window.relay.chooseFolder();
+    } catch (error) {
+      setAnnouncement(
+        error instanceof Error ? error.message : 'Relay could not open the folder picker.',
+      );
+      return;
+    }
     if (!folder) return;
 
     const existing = workspaces.find((workspace) => workspace.workspacePath === folder);
@@ -2998,24 +4149,95 @@ function App() {
     setDropTarget(null);
     draggedPaneRef.current = null;
     setCommandOpen(false);
+    setShortcutsOpen(false);
     setCommandQuery('');
-    try {
-      window.localStorage.setItem('relay.workspace', folder);
-    } catch {
-      // Persistence is a convenience; the selected folder still works for this run.
-    }
     setAnnouncement(`${pathName(folder)} added with a fresh shell.`);
   }, [selectWorkspace, workspaces]);
+
+  const closeWorkspace = useCallback((workspaceId: string) => {
+    const workspace = workspaces.find((item) => item.id === workspaceId);
+    if (!workspace) return;
+
+    if (workspaces.length === 1) {
+      setAnnouncement('Relay keeps one workspace open at all times.');
+      return;
+    }
+
+    const activeWork = workspace.sessions.filter(
+      (session) => session.state === 'starting' || session.state === 'running' || isAgentSession(session),
+    );
+    if (
+      activeWork.length > 0 &&
+      !window.confirm(
+        `Close ${workspace.workspacePath ? pathName(workspace.workspacePath) : 'this workspace'} and stop ${
+          activeWork.length
+        } active ${activeWork.length === 1 ? 'session' : 'sessions'}?`,
+      )
+    ) {
+      return;
+    }
+
+    const workspaceIndex = workspaces.findIndex((item) => item.id === workspaceId);
+    const remaining = workspaces.filter((item) => item.id !== workspaceId);
+    const fallbackWorkspace =
+      remaining[Math.min(workspaceIndex, remaining.length - 1)] ?? remaining[0];
+
+    workspace.sessions.forEach((session) => window.relay?.killTerminal(session.id));
+    setWorkspaces(remaining);
+    if (activeWorkspaceId === workspaceId && fallbackWorkspace) {
+      setActiveWorkspaceId(fallbackWorkspace.id);
+    }
+
+    const removedSessionIds = new Set(workspace.sessions.map((session) => session.id));
+    if (renamingSessionId && removedSessionIds.has(renamingSessionId)) cancelRenaming();
+    if (activeWorkspaceId === workspaceId) {
+      setDraggedPane(null);
+      setDropTarget(null);
+      draggedPaneRef.current = null;
+      setCommandOpen(false);
+      setShortcutsOpen(false);
+      setCommandQuery('');
+    }
+
+    const closedWorkspaceName = workspace.workspacePath
+      ? pathName(workspace.workspacePath)
+      : 'Local workspace';
+    setAnnouncement(
+      `${closedWorkspaceName} closed and ${workspace.sessions.length} ${
+        workspace.sessions.length === 1 ? 'session was' : 'sessions were'
+      } stopped.`,
+    );
+  }, [activeWorkspaceId, cancelRenaming, renamingSessionId, workspaces]);
 
   const selectSession = useCallback(
     (sessionId: string) => {
       const pane = panes.find((item) => item.sessionId === sessionId);
+      const session = sessions.find((item) => item.id === sessionId);
       if (pane) setActivePane(pane.id);
+      if (session) {
+        const groupKey = sessionGroupKey(session);
+        setCollapsedSessionGroups((current) => {
+          if (!current.has(groupKey)) return current;
+          const next = new Set(current);
+          next.delete(groupKey);
+          return next;
+        });
+      }
       setCommandOpen(false);
+      setShortcutsOpen(false);
       setCommandQuery('');
     },
-    [activeWorkspaceId, panes],
+    [activeWorkspaceId, panes, sessions],
   );
+
+  const toggleSessionGroup = useCallback((groupKey: SessionGroupKey) => {
+    setCollapsedSessionGroups((current) => {
+      const next = new Set(current);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  }, []);
 
   const toggleAgentNotifications = useCallback(async () => {
     if (notificationsEnabled) {
@@ -3034,10 +4256,16 @@ function App() {
       return;
     }
 
-    const permission =
-      Notification.permission === 'default'
-        ? await Notification.requestPermission()
-        : Notification.permission;
+    let permission: NotificationPermission;
+    try {
+      permission =
+        Notification.permission === 'default'
+          ? await Notification.requestPermission()
+          : Notification.permission;
+    } catch {
+      setAnnouncement('Relay could not request desktop notification permission.');
+      return;
+    }
     if (permission !== 'granted') {
       setAnnouncement('Desktop notification permission was not granted.');
       return;
@@ -3106,6 +4334,18 @@ function App() {
 
       const paneIndex = panes.findIndex((item) => item.id === paneId);
       const pane = panes[paneIndex];
+      const closedSession = pane
+        ? sessions.find((session) => session.id === pane.sessionId)
+        : undefined;
+      if (
+        closedSession &&
+        (closedSession.state === 'starting' ||
+          closedSession.state === 'running' ||
+          isAgentSession(closedSession)) &&
+        !window.confirm(`Close ${closedSession.title} and stop its process?`)
+      ) {
+        return;
+      }
       if (pane) window.relay?.killTerminal(pane.sessionId);
       if (pane) setSessions((items) => items.filter((session) => session.id !== pane.sessionId));
       if (pane?.sessionId === renamingSessionId) cancelRenaming();
@@ -3118,14 +4358,19 @@ function App() {
       if (activePane === paneId) {
         setActivePane(next[Math.min(paneIndex, next.length - 1)]?.id ?? next[0].id);
       }
-      if (pane) setAnnouncement(`${pane.sessionId.startsWith('shell') ? 'Shell' : 'Session'} closed.`);
+      if (pane) setAnnouncement(`${closedSession?.title ?? 'Session'} closed.`);
     },
-    [activePane, activeWorkspaceId, cancelRenaming, panes, renamingSessionId],
+    [activePane, activeWorkspaceId, cancelRenaming, panes, renamingSessionId, sessions],
   );
 
   const restartSession = useCallback((paneId: string, previous: Session) => {
     window.relay?.killTerminal(previous.id);
-    const replacement = createSession(previous.kind, previous.title, previous.command, previous.cwd);
+    const replacement = createSession(
+      baseSessionKind(previous.command, previous.kind),
+      previous.title,
+      previous.command,
+      previous.cwd,
+    );
     setSessions((items) => items.map((session) => (session.id === previous.id ? replacement : session)));
     setPanes((items) => items.map((pane) => (pane.id === paneId ? { ...pane, sessionId: replacement.id } : pane)));
     setActivePane(paneId);
@@ -3138,7 +4383,12 @@ function App() {
         .filter((session) => session.state === 'stopped')
         .map((session) => [
           session.id,
-          createSession(session.kind, session.title, session.command, session.cwd),
+          createSession(
+            baseSessionKind(session.command, session.kind),
+            session.title,
+            session.command,
+            session.cwd,
+          ),
         ]),
     );
     if (replacements.size === 0) return;
@@ -3163,9 +4413,12 @@ function App() {
     [activePane, activeWorkspaceId, layout],
   );
 
-  const tilePanes = useCallback((direction: SplitDirection) => {
-    setLayout((current) => tiledLayout(paneIdsInLayout(current), direction));
-    setArrangement(direction);
+  const tilePanes = useCallback((arrangement: Exclude<PaneArrangement, 'custom'>) => {
+    setLayout((current) => {
+      const paneIds = paneIdsInLayout(current);
+      return arrangement === 'grid' ? balancedGridLayout(paneIds) : tiledLayout(paneIds, arrangement);
+    });
+    setArrangement(arrangement);
   }, [activeWorkspaceId]);
 
   const beginPaneResize = (
@@ -3325,7 +4578,7 @@ function App() {
     );
   }, [activeWorkspaceId]);
 
-  const onExit = useCallback((sessionId: string, exitCode: number) => {
+  const onExit = useCallback((sessionId: string, exitCode: number, title: string) => {
     setSessions((items) =>
       items.map((session) =>
         session.id === sessionId
@@ -3336,7 +4589,10 @@ function App() {
               lastActivityAt: Date.now(),
             }
           : session,
-      ),
+        ),
+    );
+    setAnnouncement(
+      exitCode === 0 ? `${title} finished.` : `${title} failed with exit code ${exitCode}.`,
     );
   }, [activeWorkspaceId]);
 
@@ -3382,6 +4638,14 @@ function App() {
     );
   }, [activeWorkspaceId]);
 
+  const onCwdChange = useCallback((sessionId: string, cwd: string) => {
+    setSessions((items) =>
+      items.map((session) =>
+        session.id === sessionId && session.cwd !== cwd ? { ...session, cwd } : session,
+      ),
+    );
+  }, [activeWorkspaceId]);
+
   const onAgentSubmitted = useCallback((sessionId: string) => {
     setSessions((items) =>
       items.map((session) =>
@@ -3414,6 +4678,16 @@ function App() {
     );
   }, [activeWorkspaceId]);
 
+  const toggleRail = useCallback(() => {
+    if (window.matchMedia('(max-width: 56rem)').matches) {
+      setRailCollapsed(false);
+      setMobileRailOpen((value) => !value);
+      return;
+    }
+    setMobileRailOpen(false);
+    setRailCollapsed((value) => !value);
+  }, []);
+
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
       const modifier = event.metaKey || event.ctrlKey;
@@ -3434,10 +4708,30 @@ function App() {
           if (!value) setCommandQuery('');
           return !value;
         });
+        setShortcutsOpen(false);
         return;
       }
 
-      if (commandOpen) return;
+      if (modifier && event.key === '/') {
+        event.preventDefault();
+        setCommandOpen(false);
+        setShortcutsOpen((value) => !value);
+        return;
+      }
+
+      if (commandOpen || shortcutsOpen) return;
+
+      if (modifier && !event.shiftKey && key === 'b') {
+        event.preventDefault();
+        toggleRail();
+        return;
+      }
+
+      if (event.key === 'Escape' && mobileRailOpen) {
+        event.preventDefault();
+        setMobileRailOpen(false);
+        return;
+      }
 
       if (event.key === 'Escape' && focusMode) {
         event.preventDefault();
@@ -3449,6 +4743,13 @@ function App() {
       // The xterm helper textarea is excluded above, so pane management still
       // works while a terminal owns focus.
       if (isEditing) return;
+
+      if (modifier && event.shiftKey && key === 'g') {
+        event.preventDefault();
+        tilePanes('grid');
+        setAnnouncement('Panes arranged in a balanced grid.');
+        return;
+      }
 
       if (modifier && key === 'd' && !event.shiftKey) {
         event.preventDefault();
@@ -3490,7 +4791,7 @@ function App() {
 
     window.addEventListener('keydown', handleShortcut);
     return () => window.removeEventListener('keydown', handleShortcut);
-  }, [activePane, addPane, closePane, commandOpen, cycleActivePane, focusMode, railSessions, selectSession]);
+  }, [activePane, addPane, closePane, commandOpen, cycleActivePane, focusMode, mobileRailOpen, railSessions, selectSession, shortcutsOpen, tilePanes, toggleRail]);
 
   return (
     <>
@@ -3498,8 +4799,13 @@ function App() {
         Skip to terminal workspace
       </a>
 
-      <main className={`app-shell ${focusMode ? 'focus-mode' : ''}`}>
-        {!focusMode && (
+      <main
+        className={`app-shell ${focusMode ? 'focus-mode' : ''} ${railCollapsed ? 'rail-collapsed' : ''} ${
+          mobileRailOpen ? 'rail-mobile-open' : ''
+        }`}
+        data-theme={appTheme}
+      >
+        {!focusMode && (!railCollapsed || mobileRailOpen) && (
           <aside className="rail" aria-label="Workspace navigation">
             <header className="rail-brand">
               <div className="brand-lockup" aria-label="Relay">
@@ -3535,7 +4841,11 @@ function App() {
                     return group === 'needs-input' || group === 'failed';
                   }).length;
                   return (
-                    <div className="workspace-row" role="listitem" key={workspace.id}>
+                    <div
+                      className={`workspace-row ${workspaces.length > 1 ? 'closable' : ''}`}
+                      role="listitem"
+                      key={workspace.id}
+                    >
                       <button
                         type="button"
                         className={`workspace-select ${selected ? 'selected' : ''}`}
@@ -3543,7 +4853,10 @@ function App() {
                         title={`${workspace.workspacePath ?? 'Home directory'} · ${workspace.sessions.length} ${
                           workspace.sessions.length === 1 ? 'terminal' : 'terminals'
                         }${workspaceAttention > 0 ? ` · ${workspaceAttention} need attention` : ''}`}
-                        onClick={() => selectWorkspace(workspace.id)}
+                        onClick={() => {
+                          selectWorkspace(workspace.id);
+                          setMobileRailOpen(false);
+                        }}
                       >
                         <span className="workspace-icon">
                           <Icon name="folder" size={15} />
@@ -3561,6 +4874,20 @@ function App() {
                           {workspaceAttention > 0 ? workspaceAttention : workspace.sessions.length}
                         </span>
                       </button>
+                      <button
+                        type="button"
+                        className="workspace-row-action"
+                        aria-label={`Close ${workspace.workspacePath ? pathName(workspace.workspacePath) : 'local'} workspace`}
+                        title={
+                          workspaces.length === 1
+                            ? 'Keep at least one workspace open'
+                            : `Close ${workspace.workspacePath ? pathName(workspace.workspacePath) : 'local'} workspace`
+                        }
+                        disabled={workspaces.length === 1}
+                        onClick={() => closeWorkspace(workspace.id)}
+                      >
+                        <Icon name="close" size={14} />
+                      </button>
                     </div>
                   );
                 })}
@@ -3568,7 +4895,12 @@ function App() {
             </section>
 
             <section className="rail-section launch-section">
-              <button className="new-session-button" type="button" onClick={openCommandCenter}>
+              <button
+                className="new-session-button"
+                type="button"
+                onClick={openCommandCenter}
+                title={`Start a session or open one (${MOD_KEY}K)`}
+              >
                 <Icon name="plus" size={16} />
                 <span>New session</span>
               </button>
@@ -3579,12 +4911,15 @@ function App() {
                 <p className="section-label" id="sessions-label">
                   Agent queue
                 </p>
-                <span
-                  className={`section-count attention-count ${attentionCount > 0 ? 'has-attention' : ''}`}
-                  title={`${attentionCount} ${attentionCount === 1 ? 'session needs' : 'sessions need'} attention`}
-                >
-                  {attentionCount}
-                </span>
+                {attentionCount > 0 && (
+                  <span
+                    className="section-count attention-count has-attention"
+                    title={`${attentionCount} ${attentionCount === 1 ? 'session needs' : 'sessions need'} attention`}
+                    aria-label={`${attentionCount} ${attentionCount === 1 ? 'session needs' : 'sessions need'} attention`}
+                  >
+                    {attentionCount}
+                  </span>
+                )}
                 <span className="section-actions">
                   <button
                     type="button"
@@ -3609,27 +4944,41 @@ function App() {
               </div>
 
               <div className="session-groups">
-                {sessionGroups.map((group) => (
-                  <section
-                    key={group.key}
-                    className={`session-group group-${group.key}`}
-                    aria-labelledby={`session-group-${group.key}`}
-                  >
-                    <div className="session-group-heading">
-                      <span className="session-group-marker" aria-hidden="true" />
-                      <h3 id={`session-group-${group.key}`}>{group.label}</h3>
-                      <span className="session-group-count">{group.sessions.length}</span>
-                    </div>
+                {sessionGroups.map((group) => {
+                  const collapsed = collapsedSessionGroups.has(group.key);
+                  const groupLabelId = `session-group-${group.key}`;
+                  const groupListId = `${groupLabelId}-list`;
+                  return (
+                    <section
+                      key={group.key}
+                      className={`session-group group-${group.key} ${group.sessions.length === 0 ? 'is-empty' : ''} ${collapsed ? 'is-collapsed' : ''}`}
+                      aria-labelledby={groupLabelId}
+                    >
+                      <button
+                        type="button"
+                        className="session-group-heading"
+                        disabled={group.sessions.length === 0}
+                        aria-expanded={group.sessions.length > 0 ? !collapsed : undefined}
+                        aria-controls={group.sessions.length > 0 ? groupListId : undefined}
+                        onClick={() => toggleSessionGroup(group.key)}
+                      >
+                        <span className="session-group-marker" aria-hidden="true" />
+                        <span className="session-group-title" id={groupLabelId}>{group.label}</span>
+                        <span className="session-group-count">{group.sessions.length}</span>
+                        <Icon name="chevron" size={13} className="session-group-chevron" />
+                      </button>
 
-                    {group.sessions.length > 0 && (
-                      <div className="session-list" role="list">
+                    {group.sessions.length > 0 && !collapsed && (
+                      <div className="session-list" id={groupListId} role="list">
                         {group.sessions.map((session) => {
                           const index = railSessions.findIndex((item) => item.id === session.id);
                           const selected = activeSession?.id === session.id;
                           const renaming = renamingSessionId === session.id;
+                          const sessionPane = panes.find((pane) => pane.sessionId === session.id);
                           return (
                             <div
                               key={session.id}
+                              data-kind={session.kind}
                               className={`session-row ${selected ? 'selected' : ''} ${renaming ? 'renaming' : ''} ${
                                 isAgentSession(session) && session.state === 'done' ? 'agent-ready' : ''
                               }`}
@@ -3688,15 +5037,32 @@ function App() {
                                       </kbd>
                                     )}
                                   </button>
-                                  <button
-                                    className="session-row-action rename-trigger"
-                                    type="button"
-                                    title={`Rename ${session.title}`}
-                                    aria-label={`Rename ${session.title}`}
-                                    onClick={() => startRenaming(session)}
+                                  <div
+                                    className="session-row-actions"
+                                    role="group"
+                                    aria-label={`${session.title} actions`}
                                   >
-                                    <Icon name="pencil" size={14} />
-                                  </button>
+                                    <button
+                                      className="session-row-action rename-trigger"
+                                      type="button"
+                                      title={`Rename ${session.title}`}
+                                      aria-label={`Rename ${session.title}`}
+                                      onClick={() => startRenaming(session)}
+                                    >
+                                      <Icon name="pencil" size={14} />
+                                    </button>
+                                    {panes.length > 1 && sessionPane && (
+                                      <button
+                                        className="session-row-action close-session-trigger"
+                                        type="button"
+                                        title={`Close ${session.title}`}
+                                        aria-label={`Close ${session.title}`}
+                                        onClick={() => closePane(sessionPane.id)}
+                                      >
+                                        <Icon name="close" size={14} />
+                                      </button>
+                                    )}
+                                  </div>
                                 </>
                               )}
                             </div>
@@ -3705,10 +5071,20 @@ function App() {
                       </div>
                     )}
                   </section>
-                ))}
+                  );
+                })}
               </div>
             </section>
           </aside>
+        )}
+
+        {mobileRailOpen && (
+          <button
+            type="button"
+            className="rail-scrim"
+            aria-label="Close workspace navigation"
+            onClick={() => setMobileRailOpen(false)}
+          />
         )}
 
         <section className="workspace" id="terminal-workspace" tabIndex={-1}>
@@ -3726,6 +5102,18 @@ function App() {
             </div>
 
             <div className="topbar-actions">
+              {!focusMode && (
+                <button
+                  type="button"
+                  className="toolbar-button sidebar-button"
+                  onClick={toggleRail}
+                  aria-pressed={mobileRailOpen || !railCollapsed}
+                  aria-label={mobileRailOpen || !railCollapsed ? 'Hide workspace rail' : 'Show workspace rail'}
+                  title={`${mobileRailOpen || !railCollapsed ? 'Hide' : 'Show'} workspace rail (${MOD_KEY}B)`}
+                >
+                  <Icon name="sidebar" />
+                </button>
+              )}
               {stoppedCount > 1 && (
                 <button
                   type="button"
@@ -3746,27 +5134,69 @@ function App() {
               >
                 <Icon name="search" />
               </button>
-
-              <div className="layout-switcher" role="group" aria-label="Pane arrangement">
+              <button
+                type="button"
+                className="toolbar-button"
+                onClick={openShortcuts}
+                aria-label="Show keyboard shortcuts"
+                title={`Show keyboard shortcuts (${MOD_KEY}/)`}
+              >
+                <Icon name="command" />
+              </button>
+              <div className="theme-switcher" role="group" aria-label="App color theme">
                 <button
                   type="button"
-                  onClick={() => tilePanes('horizontal')}
-                  aria-label="Arrange panes in columns"
-                  aria-pressed={arrangement === 'horizontal'}
-                  title="Arrange panes in columns"
+                  className="toolbar-button"
+                  onClick={() => setAppTheme('blue')}
+                  aria-pressed={appTheme === 'blue'}
+                  aria-label="Use blue theme"
+                  title="Use blue theme"
                 >
-                  <Icon name="columns" />
+                  <span className="theme-swatch blue" aria-hidden="true" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => tilePanes('vertical')}
-                  aria-label="Arrange panes in rows"
-                  aria-pressed={arrangement === 'vertical'}
-                  title="Arrange panes in rows"
+                  className="toolbar-button"
+                  onClick={() => setAppTheme('orange')}
+                  aria-pressed={appTheme === 'orange'}
+                  aria-label="Use orange theme"
+                  title="Use orange theme"
                 >
-                  <Icon name="rows" />
+                  <span className="theme-swatch orange" aria-hidden="true" />
                 </button>
               </div>
+
+              {!focusMode && (
+                <div className="layout-switcher" role="group" aria-label="Pane arrangement">
+                  <button
+                    type="button"
+                    onClick={() => tilePanes('horizontal')}
+                    aria-label="Arrange panes in columns"
+                    aria-pressed={arrangement === 'horizontal'}
+                    title="Arrange panes in columns"
+                  >
+                    <Icon name="columns" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => tilePanes('vertical')}
+                    aria-label="Arrange panes in rows"
+                    aria-pressed={arrangement === 'vertical'}
+                    title="Arrange panes in rows"
+                  >
+                    <Icon name="rows" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => tilePanes('grid')}
+                    aria-label="Arrange panes in a balanced grid"
+                    aria-pressed={arrangement === 'grid'}
+                    title="Arrange panes in a balanced grid"
+                  >
+                    <Icon name="grid" />
+                  </button>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -3810,6 +5240,7 @@ function App() {
                 return (
                   <article
                     key={`${activeWorkspaceId}:${pane.id}`}
+                    data-kind={session.kind}
                     className={`terminal-pane state-${session.state} ${isActive ? 'active' : ''} ${
                       session.state === 'done' ? 'done-pane' : ''
                     } ${
@@ -3876,7 +5307,8 @@ function App() {
                               className="pane-title-button rename-trigger"
                               type="button"
                               draggable={false}
-                              title={`${session.command}${session.pid ? ` · PID ${session.pid}` : ''}`}
+                              title={`Rename session · ${session.command}${session.pid ? ` · PID ${session.pid}` : ''}`}
+                              aria-label={`Rename ${session.title}`}
                               onClick={(event) => {
                                 event.stopPropagation();
                                 startRenaming(session);
@@ -3885,6 +5317,9 @@ function App() {
                               <strong>{session.title}</strong>
                             </button>
                           )}
+                          <span className="pane-cwd" title={session.cwd ?? workspacePath}>
+                            {compactPath(session.cwd ?? workspacePath)}
+                          </span>
                         </span>
                       </div>
 
@@ -3932,7 +5367,7 @@ function App() {
                     </div>
 
                     {!hydrated ? (
-                      <div className="terminal-surface" aria-hidden="true" />
+                      <TerminalLoadingSurface session={session} />
                     ) : session.state === 'stopped' ? (
                       <StoppedSurface
                         session={session}
@@ -3942,6 +5377,7 @@ function App() {
                       <TerminalSurface
                         session={session}
                         active={isActive}
+                        appTheme={appTheme}
                         onActivate={() => setActivePane(pane.id)}
                         onStarted={onStarted}
                         onExit={onExit}
@@ -3949,6 +5385,7 @@ function App() {
                         onAgentSubmitted={onAgentSubmitted}
                         onAgentReady={onAgentReady}
                         onAgentKindChange={onAgentKindChange}
+                        onCwdChange={onCwdChange}
                         onActivity={onActivity}
                         onDropNotice={setAnnouncement}
                       />
@@ -4035,9 +5472,20 @@ function App() {
         onAddWorkspace={addWorkspace}
         onClose={() => setCommandOpen(false)}
       />
+      <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
-      <div className="sr-only" aria-live="polite" aria-atomic="true">
-        {announcement}
+      <div
+        className={`app-toast ${announcement ? 'visible' : ''}`}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {announcement && (
+          <>
+            <span className="app-toast-dot" aria-hidden="true" />
+            <span>{announcement}</span>
+          </>
+        )}
       </div>
     </>
   );

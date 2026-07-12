@@ -6,9 +6,10 @@ Relay is a terminal emulator and agent workspace. By design it spawns real shell
 
 Within that model, Relay keeps its own attack surface small:
 
-- The renderer runs with `contextIsolation: true` and `nodeIntegration: false`; it has no direct access to Node.js or Electron APIs.
-- All privileged operations go through a narrow preload bridge, and every IPC handler validates its inputs in the main process (workspace state is schema-checked before it is persisted or restored).
-- `shell.openExternal` only accepts `http:`/`https:` URLs.
+- The renderer is sandboxed with context isolation and no Node integration; it has no direct access to Node.js or Electron APIs.
+- All privileged operations go through a narrow preload bridge. Terminal IDs, commands, working directories, dimensions, and input sizes are validated in the main process; workspace state is schema-checked before it is persisted or restored.
+- Terminal input, resize, submit, detach, and kill operations require an active renderer subscription to that terminal.
+- `shell.openExternal` only accepts `http:`/`https:` URLs. In-app navigation and renderer-created windows are denied.
 - The production renderer ships with a strict Content Security Policy and makes no network requests. Relay has no telemetry, no auto-update, and no backend.
 - Workspace state is stored locally in Electron's `userData` directory with `0600` permissions. Terminal scrollback (which may contain sensitive output) is kept in memory only and is not written to disk.
 

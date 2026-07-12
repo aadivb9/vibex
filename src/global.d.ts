@@ -27,7 +27,7 @@ type RelayWorkspaceContents = {
   layout: RelayLayoutNode;
   activePane: string;
   focusMode: boolean;
-  arrangement: 'custom' | 'horizontal' | 'vertical';
+  arrangement: 'custom' | 'horizontal' | 'vertical' | 'grid';
 };
 
 type RelayLegacyWorkspaceSnapshot = RelayWorkspaceContents & { version: 1 };
@@ -68,7 +68,22 @@ declare global {
         codex: RelayAgentDependency;
         claude: RelayAgentDependency;
       }>;
+      getGitBranch: (cwd: string) => Promise<string | null>;
       openExternal: (url: string) => Promise<boolean>;
+      readFileReference: (reference: {
+        terminalId: string;
+        path: string;
+        line?: number;
+        endLine?: number;
+        column?: number;
+      }) => Promise<{
+        path: string;
+        relativePath: string;
+        content: string;
+        line: number;
+        endLine: number;
+        column: number;
+      }>;
       getPathForFile: (file: File) => string | null;
       createTerminal: (options: {
         id: string;
@@ -91,6 +106,9 @@ declare global {
       ) => () => void;
       onTerminalProcess: (
         callback: (payload: { id: string; process: string; kind: RelaySessionKind }) => void,
+      ) => () => void;
+      onTerminalCwd: (
+        callback: (payload: { id: string; cwd: string }) => void,
       ) => () => void;
     };
   }
